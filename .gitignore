@@ -1,0 +1,33 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+env/
+.venv*/
+
+# Generated data and caches
+data/raw_cache/
+data/google_jobs_cache/
+data/discovery_cache.json
+data/run_history.json
+data/serpapi_usage.json
+out/
+
+# Logs and artifacts
+*.log
+*.prof
+*.har
+screenshots/
+vendor/google-scraper/content/
+
+# OS
+.DS_Store
+Thumbs.db
