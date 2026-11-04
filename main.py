@@ -38,7 +38,9 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -727,6 +729,9 @@ class Config:
     data_dir: Path = Path("data")
     delay: float = 1.0
     timeout: int = 40
+    # Number of boards/requests fetched concurrently. Board endpoints tolerate
+    # this well; the global request delay still applies across all workers.
+    workers: int = 8
     user_agent: str = (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
@@ -861,6 +866,9 @@ class Config:
         cfg.out_dir = Path(env_get("OUT_DIR", str(cfg.out_dir), env_values))
         cfg.delay = float(env_get("REQUEST_DELAY", str(cfg.delay), env_values))
         cfg.timeout = int(env_get("HTTP_TIMEOUT", str(cfg.timeout), env_values))
+        cfg.workers = max(
+            1, int(env_get("SCRAPE_WORKERS", str(cfg.workers), env_values))
+        )
         cfg.proxy = env_get("PROXY_URL", "", env_values)
         cfg.user_agent = env_get("USER_AGENT", cfg.user_agent, env_values)
         cfg.google_careers = env_get("INCLUDE_GOOGLE", "1", env_values).lower() not in (
@@ -986,6 +994,8 @@ class Config:
             cfg.max_boards_per_site = args.max_boards
         if getattr(args, "delay", None) is not None:
             cfg.delay = args.delay
+        if getattr(args, "workers", None) is not None:
+            cfg.workers = max(1, args.workers)
         if getattr(args, "no_raw_cache", False):
             cfg.use_raw_cache = False
         if getattr(args, "no_robots_check", False):
@@ -1004,8 +1014,13 @@ class Config:
 class Client:
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
-        self.session = requests.Session()
         self.raw_cache = RawCache(cfg.raw_cache_dir, cfg.raw_cache_hours, cfg.use_raw_cache)
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self._last_request = 0.0
+        self.request_count = 0
+
+    def _make_session(self) -> requests.Session:
         retry = Retry(
             total=3,
             backoff_factor=1.2,
@@ -1013,21 +1028,35 @@ class Client:
             allowed_methods=frozenset({"GET", "POST"}),
             respect_retry_after_header=True,
         )
-        adapter = HTTPAdapter(max_retries=retry, pool_connections=8, pool_maxsize=8)
-        self.session.mount("https://", adapter)
-        self.session.mount("http://", adapter)
-        self.session.headers.update({
-            "User-Agent": cfg.user_agent,
+        pool = max(8, self.cfg.workers * 2)
+        adapter = HTTPAdapter(max_retries=retry, pool_connections=pool, pool_maxsize=pool)
+        session = requests.Session()
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        session.headers.update({
+            "User-Agent": self.cfg.user_agent,
             "Accept-Language": "en-US,en;q=0.9",
         })
-        self._last_request = 0.0
-        self.request_count = 0
+        return session
+
+    @property
+    def session(self) -> requests.Session:
+        # requests.Session is not safe to share across threads, so each worker
+        # gets its own connection pool.
+        session = getattr(self._local, "session", None)
+        if session is None:
+            session = self._make_session()
+            self._local.session = session
+        return session
 
     def _throttle(self) -> None:
-        wait = self.cfg.delay - (time.monotonic() - self._last_request)
-        if wait > 0:
-            time.sleep(wait)
-        self._last_request = time.monotonic()
+        # A single global clock keeps the configured delay across all workers.
+        with self._lock:
+            wait = self.cfg.delay - (time.monotonic() - self._last_request)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_request = time.monotonic()
+            self.request_count += 1
 
     def _proxies(self) -> dict[str, str] | None:
         if not self.cfg.proxy:
@@ -1036,7 +1065,6 @@ class Client:
 
     def get(self, url: str, **kwargs: Any) -> requests.Response:
         self._throttle()
-        self.request_count += 1
         kwargs.setdefault("timeout", self.cfg.timeout)
         proxies = self._proxies()
         if proxies:
@@ -1053,7 +1081,6 @@ class Client:
 
     def post_json(self, url: str, payload: Any) -> Any:
         self._throttle()
-        self.request_count += 1
         kwargs: dict[str, Any] = {"json": payload, "timeout": self.cfg.timeout}
         proxies = self._proxies()
         if proxies:
@@ -1228,6 +1255,7 @@ class RawCache:
         self.hits = 0
         self.misses = 0
         self.stores = 0
+        self._lock = threading.Lock()
 
     @staticmethod
     def _key(method: str, url: str, payload: Any = None) -> str:
@@ -1244,22 +1272,27 @@ class RawCache:
             return None
         path = self._path(self._key(method, url, payload))
         if not path.is_file():
-            self.misses += 1
+            with self._lock:
+                self.misses += 1
             return None
         try:
             entry = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            self.misses += 1
+            with self._lock:
+                self.misses += 1
             return None
         fetched = parse_iso(entry.get("fetched_at"))
         if not fetched or (now_utc() - fetched).total_seconds() / 3600.0 > self.hours:
-            self.misses += 1
+            with self._lock:
+                self.misses += 1
             return None
         body = entry.get("body")
         if not isinstance(body, str):
-            self.misses += 1
+            with self._lock:
+                self.misses += 1
             return None
-        self.hits += 1
+        with self._lock:
+            self.hits += 1
         return body
 
     def put(self, method: str, url: str, payload: Any, body: str) -> None:
@@ -1281,7 +1314,8 @@ class RawCache:
             )
         except OSError:
             return
-        self.stores += 1
+        with self._lock:
+            self.stores += 1
 
 
 class SearchCache:
@@ -1736,21 +1770,32 @@ def fetch_workday(client: Client, board: str, cfg: Config) -> list[Job]:
     stamp = now_utc()
     stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
     jobs: list[Job] = []
-    fetched = 0
-    for path, posting in postings.items():
-        # The cap is on detail requests, not on postings scanned.
-        if fetched >= cfg.max_workday_details:
-            break
-        listing_title = posting.get("title", "") or ""
-        if not title_related(listing_title):
-            continue
-        fetched += 1
-        detail: dict[str, Any] = {}
+    # The cap is on detail requests, not on postings scanned.
+    related = [
+        (path, posting)
+        for path, posting in postings.items()
+        if title_related(posting.get("title", "") or "")
+    ][: cfg.max_workday_details]
+
+    def fetch_detail(item: tuple[str, dict[str, Any]]) -> tuple[str, dict[str, Any], dict[str, Any]]:
+        path, posting = item
         try:
             detail = client.get_json_cached(base + path).get("jobPostingInfo", {}) or {}
         except Exception as exc:  # noqa: BLE001
             print(f"    [workday] {board} detail {path}: {exc}")
+            detail = {}
+        return path, posting, detail
 
+    details: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    if related:
+        # Detail pages are independent, so fetch them concurrently instead of
+        # paying one round trip per posting.
+        with ThreadPoolExecutor(
+            max_workers=max(1, min(cfg.workers, len(related)))
+        ) as pool:
+            details = list(pool.map(fetch_detail, related))
+
+    for path, posting, detail in details:
         country_hint = ""
         country_block = detail.get("country") or {}
         if isinstance(country_block, dict):
@@ -3084,6 +3129,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-boards", type=int, help="Max boards per site")
     parser.add_argument("--delay", type=float, help="Seconds between HTTP requests")
     parser.add_argument(
+        "--workers", type=int, help="Boards/requests to fetch concurrently (default 8)"
+    )
+    parser.add_argument(
         "--no-raw-cache",
         action="store_true",
         help="Re-fetch every board instead of replaying the cached responses",
@@ -3227,9 +3275,47 @@ def main(argv: list[str] | None = None) -> int:
             f"({sum(len(v) for v in boards.values())} boards)"
         )
 
-    scrape_lists = {
-        site: boards.get(site, [])[: cfg.max_boards_per_site] for site in cfg.sites
-    }
+    # If a board has been scanned in the past 3 runs, skip it for at least the
+    # next 2 runs (cool-down). We look back through run history.
+    def _should_skip_board(site: str, board: str, hist: RunHistory) -> bool:
+        if site in ("google", "google_jobs"):
+            return False
+        # Look at most recent runs first
+        runs = list(reversed(hist.entries))
+        seen_count = 0
+        runs_checked = 0
+        for run in runs:
+            boards_scanned = run.get("boards_scanned") or {}
+            if isinstance(boards_scanned, dict):
+                scanned_list = boards_scanned.get(site) or []
+            else:
+                scanned_list = []
+            if board in scanned_list:
+                seen_count += 1
+            runs_checked += 1
+            if runs_checked >= 5:  # look back enough to be safe
+                break
+        # If it appeared in all of the last 3 runs we looked at consecutively
+        # starting from most recent? Or simply appeared >=3 times in recent runs
+        # and we need to enforce cooldown of >=2 runs - skip if seen in past 3 runs
+        if seen_count >= 3:
+            return True
+        return False
+
+    scrape_lists = {}
+    for site in cfg.sites:
+        if site in ("google", "google_jobs"):
+            scrape_lists[site] = boards.get(site, [])[: cfg.max_boards_per_site]
+            continue
+        candidates = boards.get(site, [])
+        filtered = []
+        for board in candidates:
+            if _should_skip_board(site, board, history):
+                continue
+            filtered.append(board)
+            if len(filtered) >= cfg.max_boards_per_site:
+                break
+        scrape_lists[site] = filtered
 
     # 3. Scrape --------------------------------------------------------------
     fetchers = {
@@ -3279,17 +3365,36 @@ def main(argv: list[str] | None = None) -> int:
         transient=False,
     ) as progress:
         task = progress.add_task("Scraping boards", total=total_units)
-        for site in cfg.sites:
-            if site in ("google", "google_jobs"):
-                continue
-            collected: list[Job] = []
-            for board in scrape_lists.get(site, []):
-                progress.console.print(f"    [dim]{site:11}[/dim] {board}")
-                collected.extend(fetchers[site](board))
-                board_count += 1
-                estimator.advance()
-                progress.advance(task)
-            fetched_by_site[site] = collected
+        board_tasks = [
+            (site, board)
+            for site in cfg.sites
+            if site not in ("google", "google_jobs")
+            for board in scrape_lists.get(site, [])
+        ]
+        collected_by_site: dict[str, list[Job]] = {
+            site: [] for site in cfg.sites if site not in ("google", "google_jobs")
+        }
+        if board_tasks:
+            with ThreadPoolExecutor(
+                max_workers=max(1, min(cfg.workers, len(board_tasks)))
+            ) as pool:
+                future_to_board = {
+                    pool.submit(fetchers[site], board): (site, board)
+                    for site, board in board_tasks
+                }
+                for future in as_completed(future_to_board):
+                    site, board = future_to_board[future]
+                    try:
+                        collected_by_site[site].extend(future.result())
+                    except Exception as exc:  # noqa: BLE001
+                        progress.console.print(
+                            f"    [red]{site}[/red] {board}: {exc}", markup=True
+                        )
+                    progress.console.print(f"    [dim]{site:11}[/dim] {board}")
+                    board_count += 1
+                    estimator.advance()
+                    progress.advance(task)
+        fetched_by_site.update(collected_by_site)
 
         if cfg.google_careers and "google" in cfg.sites:
             progress.console.print("    [dim]google       google careers[/dim]")
@@ -3442,6 +3547,11 @@ def main(argv: list[str] | None = None) -> int:
         "jobs_scraped": sum(stats["scraped"] for stats in stats_by_site.values()),
         "jobs_kept": len(all_jobs),
         "sites": list(cfg.sites),
+        "boards_scanned": {
+            site: list(scrape_lists.get(site, []))
+            for site in cfg.sites
+            if site not in ("google", "google_jobs")
+        },
     })
 
     # 5. Summary -------------------------------------------------------------

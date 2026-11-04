@@ -184,8 +184,9 @@ A `.env` containing just the key on a single line (no `SERPAPI_KEY=`) also works
 | `BOARDS_FILE` | `data/boards.csv` | Board cache location. |
 | `OUT_DIR` | `out/results` | Output directory. |
 | `RUN_HISTORY_FILE` | `data/run_history.json` | Previous run timings used by the ETA. |
-| `REQUEST_DELAY` | `1.0` | Seconds between HTTP requests. |
+| `REQUEST_DELAY` | `1.0` | Seconds between HTTP requests (global across workers). |
 | `HTTP_TIMEOUT` | `40` | Per-request timeout in seconds. |
+| `SCRAPE_WORKERS` | `8` | Boards/requests fetched concurrently. |
 | `PROXY_URL` | - | Optional HTTP/SOCKS proxy. |
 | `USER_AGENT` | Chrome UA | Override the user agent. |
 | `INCLUDE_GOOGLE` | `1` | Set to `0` to skip Google Careers. |
@@ -424,7 +425,7 @@ the column in Excel to isolate entry-level roles.
 | A Workday job URL ended up in `boards.csv` | Fixed: single-segment Workday URLs carrying a requisition id (`_JR10449781`, `_j000704043`) are rejected as boards. Delete the row if an old one is still there. |
 | Too few rows | Edit `data/search_terms.csv` (wider matrix), set `REQUIRE_LOCATION_MATCH=0`, raise `MAX_BOARDS_PER_SITE`, or raise `MAX_AGE_DAYS` / `GOOGLE_JOBS_MAX_AGE_DAYS`. |
 | `validation_report.txt` says FAIL | Read the failing line. A freshness FAIL means the filter and the checker disagree — shouldn't happen, so report it. |
-| Requests feel slow | Raise `REQUEST_DELAY` - it is the polite setting, not a bug. |
+| Requests feel slow | Raise `SCRAPE_WORKERS` (or `--workers`) to overlap more requests, or lower `REQUEST_DELAY` - the delay is the polite setting, not a bug. |
 | First run is slow (~12 min) / `browser helper timed out` | Cold Google Jobs runs once per 12h; later runs replay the cache. Raise `GOOGLE_JOBS_TIMEOUT`, or run `--sites google_jobs` alone first so the cache is warm. |
 | `google_jobs` reports 0 returned | Google showed a consent/captcha page. The helper waits 30s, restarts the browser and retries the query twice before skipping it; if walls persist, wait a while or use `--google-jobs-mode service` with a proxy. |
 | `browser helper missing` | Create the 3.12 venv and run `camoufox fetch` (commands above), or point `GOOGLE_JOBS_PYTHON` at a Python that has Camoufox. |
