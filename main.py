@@ -370,7 +370,7 @@ def required_years(text: str | None) -> int | None:
 # --------------------------------------------------------------------------- #
 # One source of truth for "does this posting name India", used both by the
 # country parser below and by the "everything India / remote-India" dump.
-INDIA_RE = re.compile(r"\b(india|indian|bharat)\b", re.IGNORECASE)
+INDIA_RE = re.compile(r"\b(india|indian|bharat)\b|,\s*in\b", re.IGNORECASE)
 
 # Remote markers. "Hybrid" is deliberately absent: a hybrid role still needs a
 # physical base, so it is not a remote posting.
@@ -775,7 +775,7 @@ class Config:
     # Board postings stay useful for two weeks; Google's jobs panel is the slow
     # source, so it gets a tighter window.
     max_age_days: int = 14
-    google_jobs_max_age_days: int = 5
+    google_jobs_max_age_days: int = 3
     # Google's "past week" filter, passed to SerpAPI as `tbs`, so discovery
     # only returns boards that still have fresh postings.
     search_time_filter: str = "qdr:w"
@@ -1964,23 +1964,75 @@ def google_jobs_country_hint(location_raw: str, via: str = "") -> str:
     return "India"
 
 
-def pick_apply_url(apply_links: Any, fallback: str) -> str:
-    """First resolved, non-aggregator apply link, else the first usable one."""
+GOOGLE_HOST_SUFFIXES = (
+    "google.com",
+    "googleadservices.com",
+    "googleusercontent.com",
+    "gstatic.com",
+)
+
+
+def is_google_host(host: str) -> bool:
+    """True for google.com and its country domains (google.co.in, google.de)."""
+    host = (host or "").lower().split(":")[0]
+    if not host:
+        return False
+    if any(host == suffix or host.endswith("." + suffix) for suffix in GOOGLE_HOST_SUFFIXES):
+        return True
+    return bool(re.fullmatch(r"(?:www\.)?google\.[a-z]{2,3}(?:\.[a-z]{2})?", host))
+
+
+def is_google_url(url: str) -> bool:
+    """True for any Google-owned URL, including /goto and search panels."""
+    try:
+        parsed = urlparse((url or "").strip())
+    except ValueError:
+        return False
+    return parsed.scheme in ("http", "https") and is_google_host(parsed.netloc)
+
+
+def is_google_jobs_panel_url(url: str) -> bool:
+    """True for Google's jobs panel, its share links and /goto redirects.
+
+    These are navigation aids, never an application form, so they must not be
+    written to APPLY URL.
+    """
+    if not is_google_url(url):
+        return False
+    parsed = urlparse(url)
+    path = (parsed.path or "").lower()
+    query = (parsed.query or "").lower()
+    return (
+        "/goto" in path
+        or path in ("", "/")
+        or path.rstrip("/") in ("/search", "/url")
+        or "htidocid" in query
+        or "ibp=htl" in query
+    )
+
+
+def pick_apply_url(apply_links: Any, fallback: str = "") -> str:
+    """First usable employer link, else the first usable aggregator link.
+
+    Google panel URLs (``/search?ibp=htl;jobs``, ``/goto``) are navigation
+    only and are never returned.  When nothing usable is left the result is
+    blank - an honest "no link" beats a Google search page the user cannot
+    apply from.
+    """
     candidates: list[str] = []
     for entry in apply_links or []:
         if not isinstance(entry, dict):
             continue
         link = (entry.get("link") or "").strip()
-        lowered = link.lower()
-        if not link.startswith("http"):
+        if not link.startswith(("http://", "https://")):
             continue
-        if "/goto?" in lowered or "google.com/url?" in lowered:
+        if is_google_url(link):
             continue
         candidates.append(link)
     for link in candidates:
         if not any(host in link.lower() for host in APPLY_URL_AGGREGATORS):
             return link
-    return candidates[0] if candidates else (fallback or "")
+    return candidates[0] if candidates else ""
 
 
 def google_jobs_result_to_job(
@@ -2117,14 +2169,27 @@ def google_jobs_helper_paths(cfg: Config) -> tuple[Path, Path] | None:
     return python, script
 
 
+GOOGLE_JOBS_CACHE_VERSION = "2"
+
+
 def google_jobs_cache_file(cfg: Config, query: str) -> Path:
     key = hashlib.sha1(
-        f"{query}|{cfg.google_jobs_location}|IN|{cfg.google_jobs_max_age_days}".encode("utf-8")
+        (
+            f"{query}|{cfg.google_jobs_location}|IN|"
+            f"{cfg.google_jobs_max_age_days}|v{GOOGLE_JOBS_CACHE_VERSION}"
+        ).encode("utf-8")
     ).hexdigest()
     return cfg.google_jobs_cache_dir / f"{key}.json"
 
 
-def read_google_jobs_cache(cfg: Config, query: str) -> list[dict[str, Any]] | None:
+def read_google_jobs_cache_entry(
+    cfg: Config, query: str
+) -> tuple[list[dict[str, Any]], datetime] | None:
+    """Return the cached jobs plus the moment they were saved.
+
+    The save time is the reference for relative chips like "3 days ago"; using
+    the replay time instead would silently age every cached posting.
+    """
     if not cfg.google_jobs_cache or cfg.google_jobs_cache_hours <= 0:
         return None
     path = google_jobs_cache_file(cfg, query)
@@ -2140,7 +2205,14 @@ def read_google_jobs_cache(cfg: Config, query: str) -> list[dict[str, Any]] | No
     if now_utc() - saved > timedelta(hours=cfg.google_jobs_cache_hours):
         return None
     jobs = data.get("jobs")
-    return jobs if isinstance(jobs, list) else None
+    if not isinstance(jobs, list):
+        return None
+    return jobs, saved
+
+
+def read_google_jobs_cache(cfg: Config, query: str) -> list[dict[str, Any]] | None:
+    entry = read_google_jobs_cache_entry(cfg, query)
+    return entry[0] if entry else None
 
 
 def write_google_jobs_cache(cfg: Config, query: str, jobs: list[dict[str, Any]]) -> None:
@@ -2177,6 +2249,15 @@ def run_google_jobs_helper(
         "location": cfg.google_jobs_location,
         "time_period": google_jobs_time_period(cfg.google_jobs_max_age_days),
         "resolve": True,
+        "link_cache": (
+            str(cfg.google_jobs_cache_dir / "apply_links.json")
+            if cfg.google_jobs_cache
+            else ""
+        ),
+        "link_cache_days": 14,
+        "resolve_workers": 8,
+        "resolve_timeout": 15,
+        "browser_resolve_limit": 80,
         # Small batches plus a pause between queries keep Google from walling
         # the panel; a walled query is retried once the browser restarts.
         "chunk_size": 8,
@@ -2269,14 +2350,17 @@ def fetch_google_jobs_browser(
         return []
 
     items_by_query: dict[str, list[dict[str, Any]]] = {}
+    retrieved_by_query: dict[str, datetime] = {}
     todo: list[str] = []
     for query in queries:
-        cached = read_google_jobs_cache(cfg, query)
-        if cached is None:
+        entry = read_google_jobs_cache_entry(cfg, query)
+        if entry is None:
             todo.append(query)
             continue
-        items_by_query[query] = cached
-        notify(f"    [google_jobs] {query}: {len(cached)} cached")
+        items, saved_at = entry
+        items_by_query[query] = items
+        retrieved_by_query[query] = saved_at
+        notify(f"    [google_jobs] {query}: {len(items)} cached")
         if on_query:
             on_query()
 
@@ -2291,19 +2375,21 @@ def fetch_google_jobs_browser(
         fresh, _ = run_google_jobs_helper(
             python, script, cfg, todo, on_query, notify
         )
+        fresh_stamp = now_utc()
         for query, items in fresh.items():
             items_by_query[query] = items
+            retrieved_by_query[query] = fresh_stamp
             # Cache every query that finished, even when a later query hit a
             # wall or the helper timed out - otherwise a warm run repeats them.
             write_google_jobs_cache(cfg, query, items)
 
     jobs: list[Job] = []
     seen: set[str] = set()
-    stamp = now_utc()
     for query in queries:
         page = f"https://www.google.com/search?q={quote(query)}&udm=8"
+        retrieved = retrieved_by_query.get(query) or now_utc()
         for item in items_by_query.get(query, []):
-            job = google_jobs_result_to_job(item, page, stamp)
+            job = google_jobs_result_to_job(item, page, retrieved)
             if job is None or job.job_id in seen:
                 continue
             seen.add(job.job_id)
@@ -2426,6 +2512,18 @@ def enrich_and_filter(jobs: list[Job], cfg: Config) -> tuple[list[Job], dict[str
             # Same cutoff as validate_jobs uses, so the filter and the check
             # can never disagree about a posting that sits on the boundary.
             if posted and posted < now_utc() - timedelta(days=max_age):
+                stats["too_old"] += 1
+                continue
+        elif max_age and job.site == "google_jobs":
+            # Google's panel only offers day/week server-side, so the week
+            # window is narrowed here.  An undated card cannot be proven to be
+            # inside the strict window, unless its chip says it is brand new.
+            fresh_chip = re.search(
+                r"just posted|posted today|\btoday\b|\bnow\b",
+                job.source_posted_text or "",
+                re.IGNORECASE,
+            )
+            if not fresh_chip:
                 stats["too_old"] += 1
                 continue
         job.description = (job.description or "")[: cfg.description_limit]
@@ -2639,6 +2737,19 @@ def validate_jobs(jobs: list[Job], cfg: Config, scraped: int = 0) -> ValidationR
         "Apply links",
         len(with_apply) == len(jobs),
         f"{len(with_apply)}/{len(jobs)} rows carry an apply URL",
+    )
+
+    google_apply_rows = [
+        job
+        for job in jobs
+        if job.site == "google_jobs" and is_google_url(job.apply_url or "")
+    ]
+    report.add(
+        "Google Jobs apply links",
+        not google_apply_rows,
+        f"{len(google_apply_rows)} google_jobs row(s) still point at a Google "
+        "panel/goto URL instead of an employer",
+        fatal=bool(google_apply_rows),
     )
 
     duplicates = len(with_apply) - len(set(with_apply))

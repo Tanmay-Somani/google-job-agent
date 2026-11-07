@@ -196,6 +196,22 @@ class FreshnessTests(unittest.TestCase):
         self.assertEqual(len(kept), 0)
         self.assertEqual(stats["too_old"], 1)
 
+    def test_undated_google_jobs_row_is_dropped_unless_it_is_brand_new(self):
+        undated = make_job(site="google_jobs", posted_at_utc="", posted_date="")
+        kept, stats = main.enrich_and_filter([undated], self.cfg)
+        self.assertEqual(kept, [])
+        self.assertEqual(stats["too_old"], 1)
+
+        just_posted = make_job(
+            site="google_jobs",
+            posted_at_utc="",
+            posted_date="",
+            source_posted_text="Just posted",
+        )
+        kept, stats = main.enrich_and_filter([just_posted], self.cfg)
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(stats["too_old"], 0)
+
     def test_boards_keep_the_wider_window(self):
         self.cfg.max_age_days = 14
         job = self.job_posted_days_ago(10)
@@ -353,6 +369,17 @@ class ValidationTests(unittest.TestCase):
         report = main.validate_jobs([make_job()], self.cfg)
         self.assertEqual(report.status, "PASS")
 
+    def test_google_jobs_apply_url_must_not_be_a_google_panel(self):
+        job = make_job(
+            site="google_jobs",
+            apply_url="https://www.google.com/search?ibp=htl;jobs&htidocid=abc",
+        )
+        report = main.validate_jobs([job], self.cfg)
+        self.assertEqual(report.status, "FAIL")
+        self.assertTrue(
+            any(name == "Google Jobs apply links" for name, _, _ in report.checks)
+        )
+
     def test_empty_result_is_reported(self):
         report = main.validate_jobs([], self.cfg, scraped=100)
         self.assertEqual(report.status, "FAIL")
@@ -469,11 +496,35 @@ class GoogleJobsTests(unittest.TestCase):
         job = main.google_jobs_result_to_job(item, "u", main.now_utc())
         self.assertEqual(job.apply_url, "https://acme.com/careers/2")
 
-    def test_falls_back_to_the_share_url(self):
+    def test_never_falls_back_to_the_google_panel(self):
         job = main.google_jobs_result_to_job(
             self.make_item(apply_links=[]), "u", main.now_utc()
         )
-        self.assertEqual(job.apply_url, "https://www.google.com/search?htidocid=abc123")
+        self.assertEqual(job.apply_url, "")
+
+    def test_unresolved_goto_links_never_become_the_apply_url(self):
+        item = self.make_item(
+            apply_links=[
+                {"title": "Acme", "link": "https://www.google.com/goto?url=x"},
+                {"title": "Acme", "link": "https://www.google.com/search?ibp=htl;jobs"},
+            ]
+        )
+        job = main.google_jobs_result_to_job(item, "u", main.now_utc())
+        self.assertEqual(job.apply_url, "")
+
+    def test_google_panel_url_detection(self):
+        panels = [
+            "https://www.google.com/search?ibp=htl;jobs&htidocid=abc",
+            "https://www.google.com/goto?url=abc",
+            "https://google.co.in/url?q=https://acme.com",
+        ]
+        for url in panels:
+            with self.subTest(url=url):
+                self.assertTrue(main.is_google_jobs_panel_url(url))
+        for url in ("https://acme.com/careers/1", "https://www.linkedin.com/jobs/1"):
+            with self.subTest(url=url):
+                self.assertFalse(main.is_google_jobs_panel_url(url))
+                self.assertFalse(main.is_google_url(url))
 
     def test_aggregator_is_used_when_it_is_all_there_is(self):
         job = main.google_jobs_result_to_job(

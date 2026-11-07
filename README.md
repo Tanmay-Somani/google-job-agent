@@ -102,7 +102,7 @@ out/results/       the results
   validation_report.txt  pass / warn / fail checks on the rows that were written
 ```
 
-## Freshness: 14 days for boards, 5 for Google Jobs
+## Freshness: 14 days for boards, 3 for Google Jobs
 
 Three separate filters keep the results recent:
 
@@ -112,10 +112,12 @@ Three separate filters keep the results recent:
    ago (default **14**) is dropped. Postings with no date are kept, since they
    cannot be judged. Dropped count appears as `Too old` in the results table.
 3. **Google Jobs** — the panel is requested with `tbs=qdr:w` as well, then
-   narrowed locally to `GOOGLE_JOBS_MAX_AGE_DAYS` days (default **5**). The panel
-   is relevance-sorted, so an occasional older card still slips in and is dropped
-   by the local filter. Google only supports day / week / month / year server
-   side, so 4 or 5 days is fetched as "week" and trimmed locally.
+   narrowed locally to `GOOGLE_JOBS_MAX_AGE_DAYS` days (default **3**). The
+   panel is relevance-sorted, so older cards still slip into the week window and
+   are dropped by the local filter. Google only supports day / week / month /
+   year server side, so 3 days is fetched as "week" and trimmed locally. A card
+   with no date is dropped too, unless its chip says "Just posted"/"Today" -
+   otherwise it cannot be proven to fall inside the strict window.
 
 Set `MAX_AGE_DAYS=0` or `GOOGLE_JOBS_MAX_AGE_DAYS=0` to disable that age filter
 entirely.
@@ -206,7 +208,7 @@ A `.env` containing just the key on a single line (no `SERPAPI_KEY=`) also works
 | `MAX_WORKDAY_DETAILS` | `60` | Max Workday job detail fetches per board. |
 | `WORKDAY_TERMS` | 9 short tokens (`AI`, `Machine Learning`, ...) | Workday search terms. Workday's search is fuzzy, so short tokens cover more than the full title list for a fraction of the requests. |
 | `MAX_AGE_DAYS` | `14` | Drop board postings older than this many days. `0` disables it. |
-| `GOOGLE_JOBS_MAX_AGE_DAYS` | `5` | Drop Google Jobs panel postings older than this many days. `0` disables it. |
+| `GOOGLE_JOBS_MAX_AGE_DAYS` | `3` | Drop Google Jobs panel postings older than this many days. `0` disables it. |
 | `SEARCH_TIME_FILTER` | `qdr:w` | Google date filter for discovery (`qdr:d` day, `qdr:w` week, `qdr:m` month). Empty disables it. |
 | `USE_RAW_CACHE` | `1` | Replay cached board responses instead of re-fetching. |
 | `RAW_CACHE_HOURS` | `24` | How long a cached board response stays valid. |
@@ -249,16 +251,21 @@ data without re-scraping. Use `--no-raw-cache` to force fresh fetches, or delete
 Google's jobs panel is the one source that accepts a **location**, so it returns
 actual Indian postings instead of foreign boards. It is free (no SerpAPI credits,
 no account) and is queried once per title from `data/search_terms.csv` with
-`gl=in`, `location=India` and `tbs=qdr:w`, then narrowed locally to
-`GOOGLE_JOBS_MAX_AGE_DAYS` (5 days by default).
+`gl=in`, `location=India` and `tbs=qdr:w`, then narrowed locally to exactly
+`GOOGLE_JOBS_MAX_AGE_DAYS` (3 days by default). Google only understands day /
+week / month / year server-side, so three days is fetched as "week" and trimmed
+locally; undated cards are dropped unless their chip says "Just posted"/"Today".
 
 `GOOGLE_JOBS_MODE=browser` (default) renders the panel in **Camoufox** and parses
 the DOM. This is deliberate: the vendored service's normal `/jobs` path replays a
 minted identity over `curl_cffi`, and on some networks Google answers every replay
-with `/sorry` while a real browser renders the panel fine. Browser mode also
-resolves Google's opaque `/goto?url=...` tokens **inside the same session** (a
-plain HTTP client gets `400`), so `APPLY URL` is a real employer/aggregator URL,
-never a `google.com` link.
+with `/sorry` while a real browser renders the panel fine. Browser mode resolves
+Google's opaque `/goto?url=...` tokens: most are followed in parallel with
+`requests` using the live browser cookies, the remainder fall back to the same
+session in the browser. Successful targets are cached in
+`data/google_jobs_cache/apply_links.json` for 14 days. `APPLY URL` is therefore a
+real employer/aggregator URL; when no target can be resolved the cell is left
+blank, and a `google.com` panel or `/goto` link is never written.
 
 Setup once (needs Python 3.12+; main.py itself still runs on 3.10+):
 
@@ -298,6 +305,7 @@ Before the CSVs are handed over, the rows are checked against
 |-------|-----------|
 | Rows written | nothing survived although jobs were scraped |
 | Apply links | not every row has an apply URL |
+| Google Jobs apply links | a google_jobs row still points at a Google panel or `/goto` URL |
 | Duplicate apply URLs | two rows share one apply link |
 | Required fields | a row has no title or no company |
 | Freshness | a row is older than its source window (`MAX_AGE_DAYS` / `GOOGLE_JOBS_MAX_AGE_DAYS`) |
@@ -381,7 +389,7 @@ count as remote.
 | `SOURCE POSTED TEXT` | The source's own wording, e.g. `Posted 13 Days Ago`. |
 | `JOB ID` | Native id on the board. |
 | `JOB URL` | Canonical job page. |
-| `APPLY URL` | Direct application link. |
+| `APPLY URL` | Direct employer/aggregator application link. Blank when Google exposes no resolvable target - never a `google.com` panel or `/goto` URL. |
 | `SOURCE PAGE` | The exact page the row was taken from. |
 | `RETRIEVED AT (UTC)` | **Precise** timestamp of the fetch, ISO-8601 with seconds. |
 | `RETRIEVED AT (LOCAL)` | Same instant in local time with UTC offset and zone name. |
