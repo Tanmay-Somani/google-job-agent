@@ -260,12 +260,20 @@ class USLocationFilterTests(unittest.TestCase):
         self.assertEqual(kept, [])
         self.assertEqual(stats["us_location"], 1)
 
-    def test_non_us_remote_is_kept(self):
-        for location in ("Remote, Global", "Remote - Canada", "Remote - India"):
+    def test_non_india_remote_is_dropped(self):
+        for location in ("Remote, Global", "Remote - Canada", "Remote - US"):
+            with self.subTest(location=location):
+                kept, stats = self.filter_one(location)
+                self.assertEqual(kept, [])
+                self.assertEqual(stats["us_location"] + stats["non_india"], 1)
+
+    def test_remote_india_is_kept(self):
+        for location in ("Remote - India", "Remote (India)", "Anywhere in India"):
             with self.subTest(location=location):
                 kept, stats = self.filter_one(location)
                 self.assertEqual(len(kept), 1)
                 self.assertEqual(stats["us_location"], 0)
+                self.assertEqual(stats["non_india"], 0)
 
     def test_india_job_is_kept(self):
         kept, stats = self.filter_one("Pune, IN")
@@ -630,6 +638,222 @@ class GoogleJobsFetchTests(unittest.TestCase):
             main.write_google_jobs_cache(cfg, "AI Engineer", items)
             self.assertEqual(main.read_google_jobs_cache(cfg, "AI Engineer"), items)
             self.assertIsNone(main.read_google_jobs_cache(cfg, "Data Analyst"))
+
+
+class GoogleFormTests(unittest.TestCase):
+    def test_recognises_form_hosts(self):
+        for url in (
+            "https://forms.gle/abc123XYZ",
+            "https://docs.google.com/forms/d/e/1FAIpQLSf/viewform",
+            "https://forms.google.com/forms/d/e/abc/viewform",
+        ):
+            self.assertTrue(main.is_google_form_url(url), url)
+
+    def test_rejects_other_google_urls(self):
+        for url in (
+            "https://www.google.com/search?q=jobs",
+            "https://docs.google.com/document/d/abc/edit",
+            "https://www.google.com/about/careers/applications/jobs/results/1",
+            "",
+        ):
+            self.assertFalse(main.is_google_form_url(url), url)
+
+    def test_extracts_form_from_html_and_plain_text(self):
+        html = (
+            '<p>Apply here: <a href="https://forms.gle/abc123">form</a></p>'
+        )
+        self.assertEqual(
+            main.extract_google_form_url(html), "https://forms.gle/abc123"
+        )
+        self.assertEqual(
+            main.extract_google_form_url(
+                "Fill this: https://docs.google.com/forms/d/e/XYZ/viewform?usp=sf_link"
+            ),
+            "https://docs.google.com/forms/d/e/XYZ/viewform?usp=sf_link",
+        )
+
+    def test_extraction_unescapes_entities_and_trims_punctuation(self):
+        html = (
+            'see <a href="https://docs.google.com/forms/d/e/ABC/viewform?a=1&amp;b=2">'
+            "apply</a>."
+        )
+        self.assertEqual(
+            main.extract_google_form_url(html),
+            "https://docs.google.com/forms/d/e/ABC/viewform?a=1&b=2",
+        )
+        self.assertEqual(
+            main.extract_google_form_url("(https://forms.gle/paren)"),
+            "https://forms.gle/paren",
+        )
+
+    def test_no_form_returns_empty(self):
+        self.assertEqual(main.extract_google_form_url(None), "")
+        self.assertEqual(main.extract_google_form_url("no links here"), "")
+
+    def test_pick_apply_url_prefers_employer_then_form_then_aggregator(self):
+        employer = {"title": "Careers", "link": "https://acme.com/careers/1"}
+        form = {"title": "Form", "link": "https://forms.gle/abc"}
+        repost = {"title": "LinkedIn", "link": "https://www.linkedin.com/jobs/1"}
+        self.assertEqual(
+            main.pick_apply_url([repost, form, employer]),
+            "https://acme.com/careers/1",
+        )
+        self.assertEqual(main.pick_apply_url([repost, form]), "https://forms.gle/abc")
+        self.assertEqual(main.pick_apply_url([repost]), "https://www.linkedin.com/jobs/1")
+        # A Google panel URL is never an apply link.
+        self.assertEqual(
+            main.pick_apply_url([{"link": "https://www.google.com/goto?url=x"}]), ""
+        )
+
+    def test_google_jobs_row_uses_form_when_nothing_else_exists(self):
+        item = {
+            "id": "form1",
+            "title": "AI Engineer",
+            "company": "Acme",
+            "location": "Bengaluru, India",
+            "link": "https://www.google.com/search?htidocid=form1",
+            "description": "Apply: https://forms.gle/abc123",
+            "apply_links": [],
+        }
+        job = main.google_jobs_result_to_job(item, "u", main.now_utc())
+        self.assertEqual(job.form_url, "https://forms.gle/abc123")
+        self.assertEqual(job.apply_url, "https://forms.gle/abc123")
+
+    def test_detect_form_url_fills_a_blank_apply_link(self):
+        job = make_job(
+            description="Apply through https://docs.google.com/forms/d/e/ABC/viewform",
+            apply_url="",
+        )
+        main.detect_form_url(job)
+        self.assertEqual(
+            job.form_url, "https://docs.google.com/forms/d/e/ABC/viewform"
+        )
+        self.assertEqual(job.apply_url, job.form_url)
+
+    def test_detect_form_url_never_overwrites_a_real_apply_link(self):
+        job = make_job(description="https://forms.gle/abc", apply_url="https://acme.com/a")
+        main.detect_form_url(job)
+        self.assertEqual(job.form_url, "https://forms.gle/abc")
+        self.assertEqual(job.apply_url, "https://acme.com/a")
+
+    def test_google_form_is_a_column_and_a_row_value(self):
+        self.assertIn("GOOGLE FORM", main.CSV_COLUMNS)
+        self.assertIn("GOOGLE FORM", main.URL_COLUMNS)
+        job = make_job(form_url="https://forms.gle/abc")
+        row = job.as_row()
+        self.assertEqual(row["GOOGLE FORM"], "https://forms.gle/abc")
+        self.assertEqual(set(row), set(main.CSV_COLUMNS))
+
+    def test_apply_list_writes_form_only_rows(self):
+        jobs = [
+            make_job(
+                title="AI Engineer",
+                apply_url="",
+                form_url="https://forms.gle/abc",
+                posted_date="2026-11-01",
+            )
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = main.write_apply_list(Path(tmp) / "apply.csv", jobs)
+            with path.open(encoding="utf-8-sig", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["GOOGLE FORM"], "https://forms.gle/abc")
+
+
+JOBFOUND_FEED = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Jobfound - Latest Job Opportunities</title>
+  <entry>
+    <id>urn:jobfound:job:6af056a2003dcf710c7d</id>
+    <title type="text">AI Engineer</title>
+    <link href="https://jobfound.org/job/acme-ai-engineer-bengaluru-india-8-november-2026" rel="alternate" type="text/html"/>
+    <link href="https://careers.acme.com/job/42?feedId=1&amp;source=jobfound.org" rel="related" title="Apply"/>
+    <updated>2026-11-08T11:01:54.752Z</updated>
+    <published>2026-11-08T11:01:54.752Z</published>
+    <author><name>Acme</name></author>
+    <content type="html"><![CDATA[
+      <p>Build models. Apply via <a href="https://forms.gle/form42">this form</a>.</p>
+    ]]></content>
+    <category term="Internship" label="Job Type: Internship"/>
+    <category term="location:India" label="Location: India"/>
+    <category term="experience:entry" label="Entry Level"/>
+  </entry>
+  <entry>
+    <id>urn:jobfound:job:noapply</id>
+    <title type="text">Data Analyst</title>
+    <link href="https://jobfound.org/job/globex-data-analyst" rel="alternate" type="text/html"/>
+    <published>2026-11-07T10:00:00Z</published>
+    <author><name>Globex</name></author>
+    <summary type="text">Remote role, no direct link.</summary>
+    <category term="location:Global Remote" label="Location: Global Remote"/>
+  </entry>
+</feed>
+"""
+
+
+class JobfoundFeedTests(unittest.TestCase):
+    def test_parses_entries_and_categories(self):
+        jobs = main.parse_jobfound_feed(JOBFOUND_FEED)
+        self.assertEqual(len(jobs), 2)
+
+        first = jobs[0]
+        self.assertEqual(first.site, "jobfound")
+        self.assertEqual(first.title, "AI Engineer")
+        self.assertEqual(first.company, "Acme")
+        self.assertEqual(first.location_raw, "India")
+        self.assertEqual(first.employment_type, "Internship")
+        self.assertEqual(first.posted_date, "2026-11-08")
+        self.assertEqual(first.job_id, "6af056a2003dcf710c7d")
+        self.assertEqual(
+            first.job_url, "https://jobfound.org/job/acme-ai-engineer-bengaluru-india-8-november-2026"
+        )
+        self.assertEqual(first.city_hint, "Bengaluru")
+        # The referral tag is gone, the employer's own params are kept.
+        self.assertEqual(first.apply_url, "https://careers.acme.com/job/42?feedId=1")
+        self.assertEqual(first.form_url, "https://forms.gle/form42")
+        self.assertIn("Build models.", first.description)
+
+    def test_missing_apply_link_falls_back_to_the_jobfound_page(self):
+        job = main.parse_jobfound_feed(JOBFOUND_FEED)[1]
+        self.assertEqual(job.location_raw, "Global Remote")
+        self.assertEqual(job.apply_url, "https://jobfound.org/job/globex-data-analyst")
+        self.assertEqual(job.job_url, job.apply_url)
+        self.assertEqual(job.form_url, "")
+        self.assertEqual(job.employment_type, "")
+
+    def test_invalid_xml_returns_no_rows(self):
+        self.assertEqual(main.parse_jobfound_feed("<html>not a feed"), [])
+
+    def test_tracking_tags_are_stripped_everywhere(self):
+        self.assertEqual(
+            main.strip_jobfound_tracking(
+                "https://jobs.example.com/a?gh_src=jobfound.org&x=1"
+            ),
+            "https://jobs.example.com/a?x=1",
+        )
+        self.assertEqual(
+            main.strip_jobfound_tracking(
+                "https://jobs.example.com/a?source=jobfound.org"
+            ),
+            "https://jobs.example.com/a",
+        )
+        # Unrelated params are untouched, byte for byte.
+        self.assertEqual(
+            main.strip_jobfound_tracking("https://jobs.example.com/a?x=1&y=2"),
+            "https://jobs.example.com/a?x=1&y=2",
+        )
+
+    def test_jobfound_is_a_registered_source(self):
+        self.assertIn("jobfound", main.SEED_BOARDS)
+        self.assertIn("feed", main.SEED_BOARDS["jobfound"])
+        self.assertIn(
+            "zendesk.wd1.myworkdayjobs.com/zendesk", main.SEED_BOARDS["workday"]
+        )
+        self.assertIn(
+            "jobfound",
+            main.Config().sites,
+        )
 
 
 if __name__ == "__main__":

@@ -30,7 +30,19 @@
 - [x] Entry-level seniority filter: drop Senior / Lead / Mid-Level and > `MAX_YEARS` roles
 - [x] Direct apply links per source (Greenhouse `#app`, Ashby `/application`,
       Workday `/apply`, Lever `applyUrl`)
-- [x] `out/results/apply_list.csv` - apply-first list, newest first
+- [x] `out/results/apply_list-<YYYYMMDD-HHMMSS>.csv` - apply-first list, newest first,
+      one timestamped file per run (never overwritten)
+- [x] **Google Form apply links** - `forms.gle` / `docs.google.com/forms` links are
+      detected in every source's description (before truncation), stored in the
+      `GOOGLE FORM` column, used as `APPLY URL` when nothing else exists, and
+      ranked above reposting aggregators but below the employer's own site
+- [x] **jobfound.org source (`jobfound`)** - reads the public Atom feed
+      `https://jobfound.org/feeds/jobs` (200 newest entries) with
+      `xml.etree.ElementTree`; maps the employer apply link, company, real
+      published timestamp, location / job-type categories and posting HTML;
+      strips jobfound referral tags; one request per run, no browser, no cache
+- [x] **Zendesk Workday seed** - `zendesk.wd1.myworkdayjobs.com/zendesk` added to
+      `SEED_BOARDS["workday"]` (verified: 143 postings for "AI")
 - [x] `out/results/india_remote_all.csv` - entry-level India / remote-India postings the
       title filter rejected (senior, lead and mid-level still excluded)
 - [x] Split freshness window: boards `MAX_AGE_DAYS=14`, Google Jobs
@@ -38,7 +50,8 @@
 - [x] Raw response cache in `data/raw_cache/` (24h TTL) - repeat runs are ~5x faster
 - [x] Validation gate + `out/results/validation_report.txt` before results are shipped
 - [x] Advisory `robots.txt` check per host (reported, never enforced)
-- [x] Offline unit tests (`tests/test_parsers.py`, 64 tests, stdlib `unittest`)
+- [x] Offline unit tests (`tests/test_parsers.py`, `tests/test_sources.py`,
+      `tests/test_phase1.py`, 123 tests, stdlib `unittest`)
 - [x] Fix: a Workday *job* URL was cached as a board slug, costing 34 failed
       requests per bad board; now rejected and aborted after one request
 - [x] Fix: Workday now searches 9 short terms instead of all 34 titles per board
@@ -68,6 +81,39 @@
       enabled, so `--sites google_jobs` spends zero credits
 - [x] Aggregator board blocklist (`lever,jobgether`) applied when loading and
       discovering boards; the cached row was purged (yield 28 → 7 genuine roles)
+- [x] **Tier 1 ATS sources** - SmartRecruiters, Workable, Recruitee, Teamtailor,
+      Personio and Breezy HR adapters, all fed by the existing seed packs and
+      discovery cache; discovery queries added for every new ATS
+- [x] **Tier 1 remote feeds** - Remotive, Remote OK, Arbeitnow, We Work Remotely
+      and Himalayas; single-request JSON/RSS, pseudo-board `feed`, capped by
+      `MAX_FEED_JOBS`
+- [x] **Internshala source** - server-rendered `/jobs/keywords-<term>` listing
+      pages (no query strings, which robots.txt disallows), one page per title,
+      capped by `MAX_INTERNSHALA_QUERIES`; parses title, company, city,
+      stipend/salary, skills and relative posted chip; tagged `IN`
+- [x] **Tier 2 India-specific boards** - Instahyre (`api/v1/job_search`,
+      skill-filtered by AI / Machine Learning / Data Science, capped by
+      `MAX_INSTAHYRE_JOBS`), Hirist (`gladiator.hirist.tech/job/search`, one
+      query per title, capped by `MAX_HIRIST_QUERIES`) and Cutshort
+      (server-rendered category pages parsed from `__NEXT_DATA__`, capped by
+      `MAX_CUTSHORT_PAGES`). All rows are tagged `IN` and use the `feed`
+      pseudo-board. Naukri (reCAPTCHA-gated API) and Foundit (`/middleware/`
+      disallowed by robots.txt) are deliberately deferred
+- [x] **Strict India-only output** - `INDIA_ONLY=1` (default) drops US, Canada
+      and global-remote rows unless the posting proves India (country, Indian
+      city, `India` in the raw location, or an `IN` hint); `--no-india-only`
+      restores the old behaviour
+- [x] **Tier 3.1 seen-jobs delta** - `data/state.db` stores a fingerprint per
+      posting; `NEW THIS RUN` column, `new_jobs-<ts>.csv`, workbook
+      `New This Run` sheet, and `seen/new/changed/closed/reopened` counters.
+      Closure is scoped to boards fetched successfully this run
+- [x] **Board health + HTTP cache moved to SQLite** (`cache_db.StateStore`) with
+      `data/boards.csv` kept as a readable export; `data/seeds/*.csv` packs
+- [x] **Host-aware jittered throttling** - sensitive hosts (Google, LinkedIn,
+      Naukri, Indeed, SerpAPI) use `REQUEST_DELAY` + `DELAY_JITTER`; board hosts
+      use the faster `BOARD_DELAY` + `BOARD_JITTER`
+- [x] `parse_date_any` handles ISO, RFC-2822, epoch integers and Recruitee's
+      `" UTC"` suffix
 
 ## Next - highest value
 
@@ -94,7 +140,9 @@
       read the facet ids.
 - [ ] **Add LinkedIn / Naukri / Indeed** as sources. All three need either an
       official API or aggressive anti-bot handling - design a `Source` protocol
-      so new boards plug in without touching the writers.
+      so new boards plug in without touching the writers. Naukri's `jobapi/v3`
+      returns `recaptcha required` without a browser session; Foundit's JSON
+      endpoint is under `/middleware/`, which `robots.txt` disallows
 - [ ] **Company-level Greenhouse/Lever/Ashby lists.** Some boards expose a
       second-level "all departments" endpoint; enumerating them avoids one
       request per board.
@@ -131,8 +179,9 @@
 - [x] **Excel hyperlinks** - make `JOB URL`, `APPLY URL` and `SOURCE PAGE`
       clickable.
 - [ ] **A `Duplicates` sheet** for the same job posted on several boards.
-- [ ] **A `New This Run` sheet** comparing against the previous run's output
-      (job id set difference) so newly posted roles pop out.
+- [x] **A `New This Run` sheet** comparing against the previous run's output
+      (fingerprint set difference in `data/state.db`) so newly posted roles pop
+      out; also written as `new_jobs-<ts>.csv` and the `NEW THIS RUN` column
 - [ ] **A `Search Terms` sheet** mirroring the matrix CSV into the workbook so
       the result rows can be traced back to the term that found them.
 - [ ] **CSV dialect note.** Files are written as UTF-8 with BOM so Excel opens
@@ -161,8 +210,9 @@
 
 - [ ] **Async fetching** (`httpx` + `asyncio`) with a concurrency cap, keeping
       the same polite delay per host.
-- [ ] **Persistent job store** (SQLite) instead of re-scraping whole boards
-      every run - only fetch boards that changed.
+- [x] **Persistent job store** (SQLite) instead of re-scraping whole boards
+      every run - `data/state.db` now keeps the seen-jobs history and the
+      parsed-board/HTTP caches (only changed payloads are re-parsed).
 - [ ] **Scheduling** - a daily run that diffs against the previous day and
       emails or notifies only new postings.
 - [ ] **Deduplicate across boards** by title + company fingerprint, since
@@ -173,9 +223,13 @@
 - [ ] **Logging** with levels and a rotating file instead of `print`.
 - [x] **Unit tests** for `parse_location`, `detect_level`, `matches_keyword`,
       `relative_posted_to_datetime`, `board_key_from_url`, `load_search_matrix`
-      and `robust_average` -> `tests/test_parsers.py` (64 tests, offline).
+      and `robust_average` -> `tests/test_parsers.py`
+- [x] **Source + delta tests** -> `tests/test_sources.py` (ATS/feed/Internshala
+      adapters, India-only filtering, seen-jobs delta); suite is now 123 tests,
+      fully offline
 - [ ] **Add `load_search_matrix` and `robust_average` to the test suite**
-      (the current 64 cover the parsers, filters, writers, caches, Google Jobs mapping and validation).
+      (the current 123 cover the parsers, filters, writers, caches, sources,
+      delta store, Google Jobs mapping and validation).
 - [ ] **A `--dry-run`** mode that prints the plan (queries, boards, output
       files) without making any request.
 - [ ] **Pre-commit hook** running the linter and the tests.

@@ -10,6 +10,11 @@ Sources (all use public, unauthenticated endpoints)
     lever        https://api.lever.co/v0/postings/{board}
     ashby        https://api.ashbyhq.com/posting-api/job-board/{board}
     workday      https://{tenant}.wd*.myworkdayjobs.com/wday/cxs/{tenant}/{site}/jobs
+    jobfound     https://jobfound.org/feeds/jobs  (Atom feed, employer apply links)
+    internshala  https://internshala.com/jobs/keywords-{term}  (India only)
+    instahyre    https://www.instahyre.com/api/v1/job_search/  (India only)
+    hirist       https://gladiator.hirist.tech/job/search  (India only)
+    cutshort     https://cutshort.io/jobs/{category}  (India only, Next.js SSR)
     google       https://www.google.com/about/careers/applications/jobs/results/
 
 How boards are found
@@ -37,18 +42,22 @@ import os
 import re
 import subprocess
 import sys
+import random
 import tempfile
 import threading
 import time
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit, urlunsplit
 from urllib import robotparser
 
 import requests
+from bs4 import BeautifulSoup
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
@@ -68,7 +77,9 @@ from rich.progress import (
 from rich.table import Table
 from urllib3.util.retry import Retry
 
-VERSION = "1.0.0"
+from cache_db import JobSyncResult, StateStore, job_fingerprint
+
+VERSION = "1.2.0"
 
 # --------------------------------------------------------------------------- #
 # Seed board list - verified working boards.  boards.csv is created from this
@@ -133,7 +144,63 @@ SEED_BOARDS: dict[str, list[str]] = {
         "salesforce.wd12.myworkdayjobs.com/External_Career_Site",
         "adobe.wd5.myworkdayjobs.com/external_experienced",
         "intel.wd1.myworkdayjobs.com/External",
+        "zendesk.wd1.myworkdayjobs.com/zendesk",
     ],
+    # The ATS families below use public, unauthenticated JSON/XML feeds.  A
+    # board key is the tenant slug only; the adapter knows how to build the URL.
+    "smartrecruiters": ["Uber", "Square", "Ubisoft", "Atlassian"],
+    "workable": ["blueground", "getyourguide", "gorillas", "personio", "tier"],
+    "recruitee": ["bunq", "channable"],
+    "teamtailor": ["career", "storytel", "hemnet"],
+    "personio": ["tado"],
+    "breezy": ["breezy"],
+    # jobfound.org is a single aggregated Atom feed, not a family of per-tenant
+    # boards, so it gets one pseudo-board named "feed".
+    "jobfound": ["feed"],
+    # Public remote-job feeds.  One request each, no browser, no tenant slug.
+    "remotive": ["feed"],
+    "remoteok": ["feed"],
+    "arbeitnow": ["feed"],
+    "weworkremotely": ["feed"],
+    "himalayas": ["feed"],
+    # Internshala is India-only and keyword-driven; one pseudo-board fans out
+    # over the configured titles.
+    "internshala": ["feed"],
+    # India-specific boards added in Tier 2.  Each is a single query source
+    # (keyword-driven or a paginated national listing), so one pseudo-board.
+    "instahyre": ["feed"],
+    "hirist": ["feed"],
+    "cutshort": ["feed"],
+}
+
+# Board families that are discovered through search + a board cache.  Feed and
+# query sources (jobfound, remotive, google, ...) are fetched once per run and
+# do not take part in discovery.
+BOARD_SITES = {
+    "greenhouse",
+    "lever",
+    "ashby",
+    "workday",
+    "smartrecruiters",
+    "workable",
+    "recruitee",
+    "teamtailor",
+    "personio",
+    "breezy",
+}
+
+# Sources that expose one global feed rather than per-tenant boards.
+FEED_SOURCES = {
+    "jobfound",
+    "remotive",
+    "remoteok",
+    "arbeitnow",
+    "weworkremotely",
+    "himalayas",
+    "internshala",
+    "instahyre",
+    "hirist",
+    "cutshort",
 }
 
 # Domains that identify each board family inside a search result URL.
@@ -142,6 +209,12 @@ SITE_DOMAINS: dict[str, list[str]] = {
     "lever": ["jobs.lever.co"],
     "ashby": ["jobs.ashbyhq.com"],
     "workday": ["myworkdayjobs.com"],
+    "smartrecruiters": ["jobs.smartrecruiters.com", "careers.smartrecruiters.com"],
+    "workable": ["apply.workable.com"],
+    "recruitee": ["recruitee.com"],
+    "teamtailor": ["teamtailor.com"],
+    "personio": ["jobs.personio.de", "jobs.personio.com"],
+    "breezy": ["breezy.hr"],
 }
 
 # Bare `site:` queries enumerate boards far more reliably than site: plus
@@ -152,6 +225,12 @@ DEFAULT_DISCOVERY_QUERIES = [
     "site:jobs.lever.co",
     "site:jobs.ashbyhq.com",
     "site:myworkdayjobs.com",
+    "site:jobs.smartrecruiters.com",
+    "site:apply.workable.com",
+    "site:recruitee.com",
+    "site:teamtailor.com",
+    "site:jobs.personio.de",
+    "site:breezy.hr",
 ]
 
 DEFAULT_TITLES = [
@@ -469,6 +548,20 @@ CITY_NAMES = [
     "Tel Aviv", "Dubai", "Bengaluru",
 ]
 
+# Cities that prove a posting is in India even when the string never says
+# "India" (e.g. "Bengaluru, Karnataka").
+INDIA_CITY_NAMES = {
+    "Bengaluru", "Bangalore", "Hyderabad", "Pune", "Chennai", "Mumbai",
+    "Delhi", "New Delhi", "Gurugram", "Gurgaon", "Noida", "Greater Noida",
+    "Kolkata", "Ahmedabad", "Coimbatore", "Jaipur", "Kanpur", "Nagpur",
+    "Lucknow", "Bhopal", "Patna", "Thiruvananthapuram", "Trivandrum",
+    "Visakhapatnam", "Bhubaneswar", "Mysuru", "Mysore", "Indore", "Kochi",
+    "Cochin", "Goa", "Gandhinagar", "Vadodara", "Surat", "Rajkot", "Ludhiana",
+    "Varanasi", "Ranchi", "Madurai", "Trichy", "Vijayawada", "Amritsar",
+    "Dehradun", "Chandigarh", "Guwahati", "Thane", "Navi Mumbai",
+    "Secunderabad",
+}
+
 # --------------------------------------------------------------------------- #
 # Output columns
 # --------------------------------------------------------------------------- #
@@ -476,6 +569,7 @@ CSV_COLUMNS = [
     "JOB POSITION",
     "COMPANY",
     "APPLY URL",
+    "GOOGLE FORM",
     "LEVEL OF ENTRY",
     "CITY",
     "COUNTRY",
@@ -493,10 +587,11 @@ CSV_COLUMNS = [
     "RETRIEVED AT (LOCAL)",
     "MATCHED TITLE KEYWORD",
     "MATCHED LOCATION KEYWORD",
+    "NEW THIS RUN",
     "DESCRIPTION",
 ]
 
-URL_COLUMNS = {"JOB URL", "APPLY URL", "SOURCE PAGE"}
+URL_COLUMNS = {"JOB URL", "APPLY URL", "GOOGLE FORM", "SOURCE PAGE"}
 
 
 # --------------------------------------------------------------------------- #
@@ -599,6 +694,29 @@ def epoch_to_utc(value: Any) -> datetime | None:
         return None
 
 
+def parse_date_any(value: str | None) -> datetime | None:
+    """Parse ISO-8601 or RFC-2822 dates (RSS feeds use the latter)."""
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        # Some feeds (Arbeitnow) publish epoch seconds as an integer.
+        return epoch_to_utc(value)
+    text = value.strip()
+    # Recruitee publishes "2026-01-02 10:00:00 UTC".
+    if text.upper().endswith(" UTC"):
+        text = text[:-4].strip()
+    parsed = parse_iso(text)
+    if parsed is not None:
+        return parsed
+    try:
+        moment = parsedate_to_datetime(text)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment
+
+
 def google_jobs_time_period(days: int) -> str | None:
     """Coarse Google ``tbs`` window for the jobs panel.
 
@@ -654,6 +772,47 @@ def matches_keyword(text: str, keyword: str, prefix: bool = False) -> bool:
     return bool(re.search(pattern, text, re.IGNORECASE))
 
 
+class KeywordMatcher:
+    """Pre-compiled keyword list, used where the same terms are tested a lot.
+
+    It keeps the exact boundaries of :func:`matches_keyword` - locations stay
+    strict so "India" never matches "Indianapolis" - while compiling each
+    pattern once instead of once per job.
+    """
+
+    def __init__(self, keywords: Iterable[str], prefix: bool = False) -> None:
+        unique = list(dict.fromkeys(k.strip() for k in keywords if k and k.strip()))
+        self.keywords = unique
+        self.prefix = prefix
+        self._patterns = [
+            re.compile(
+                r"(?<!\w)" + re.escape(keyword) + (r"(?!\w)" if not prefix else ""),
+                re.IGNORECASE,
+            )
+            for keyword in unique
+        ]
+
+    def __len__(self) -> int:
+        return len(self.keywords)
+
+    def __bool__(self) -> bool:
+        return bool(self.keywords)
+
+    def matches(self, text: str | None) -> bool:
+        if not text:
+            return False
+        return any(pattern.search(text) for pattern in self._patterns)
+
+    def first(self, text: str | None) -> str:
+        """The first keyword (in list order) that matches ``text``."""
+        if not text:
+            return ""
+        for keyword, pattern in zip(self.keywords, self._patterns):
+            if pattern.search(text):
+                return keyword
+        return ""
+
+
 def detect_level(title: str, description: str) -> str:
     for label, pattern in TITLE_LEVEL_RULES:
         if re.search(pattern, title or "", re.IGNORECASE):
@@ -702,6 +861,27 @@ def parse_location(raw: str, country_hint: str = "", city_hint: str = "") -> tup
     return country, city
 
 
+def is_india_location(
+    country: str, city: str, raw: str, *hints: str
+) -> bool:
+    """True when a posting can be proven to be in India.
+
+    Used by the strict India-only gate: "Remote" / "Worldwide" on its own is
+    not enough, and neither is a US or Canadian location.
+    """
+    if (country or "").strip().lower() == "india":
+        return True
+    if INDIA_RE.search(raw or ""):
+        return True
+    if (city or "").strip() in INDIA_CITY_NAMES:
+        return True
+    for hint in hints:
+        text = (hint or "").strip().lower()
+        if text == "in" or "india" in text:
+            return True
+    return False
+
+
 # --------------------------------------------------------------------------- #
 # Config
 # --------------------------------------------------------------------------- #
@@ -725,9 +905,21 @@ class Config:
     refresh_search: bool = False
     max_boards_per_site: int = 30
     boards_file: Path = Path("data/boards.csv")
+    # Curated seed packs (data/seeds/*.csv) are merged into the board list on
+    # every run, so coverage grows without spending search credits.
+    seeds_dir: Path = Path("data/seeds")
     out_dir: Path = Path("out/results")
     data_dir: Path = Path("data")
+    # Persistent job-state store.  When enabled, each run diffs its rows against
+    # the previous runs and can emit only the new postings.
+    state_db_file: Path = Path("data/state.db")
+    use_state_db: bool = True
     delay: float = 1.0
+    # Board APIs are cheap and tolerant, so they get a shorter polite delay than
+    # the sensitive search hosts (Google, SerpAPI, DuckDuckGo).
+    board_delay: float = 0.35
+    board_jitter: float = 0.15
+    delay_jitter: float = 0.25
     timeout: int = 40
     # Number of boards/requests fetched concurrently. Board endpoints tolerate
     # this well; the global request delay still applies across all workers.
@@ -754,8 +946,30 @@ class Config:
     google_jobs_cache_hours: int = 12
     google_jobs_cache_dir: Path = Path("data/google_jobs_cache")
     require_location_match: bool = True
+    # Strict India-only mode: a row must prove it is in India (country, city,
+    # "India" in the location, or an IN country hint).  US / Canada / global
+    # remote rows are dropped even though they would otherwise pass the
+    # location keyword match.
+    india_only: bool = True
     persist_boards: bool = True
     max_workday_details: int = 60
+    # SmartRecruiters exposes descriptions only on the per-posting endpoint, so
+    # details are fetched for title-matched rows only, up to this cap.
+    max_smartrecruiters_details: int = 40
+    # Safety cap on a single remote-job feed (all of them paginate or return a
+    # few hundred entries at most).
+    max_feed_jobs: int = 300
+    # Internshala is fetched per title keyword (internships + jobs).  Cap the
+    # number of keywords so the HTML scrape stays small and polite.
+    max_internshala_queries: int = 6
+    # Instahyre's public API is paginated nationally; cap the rows so the run
+    # stays bounded (35 per page).
+    max_instahyre_jobs: int = 105
+    # Hirist is queried per title keyword (30 rows per query).
+    max_hirist_queries: int = 6
+    # Cutshort renders 50 jobs per category page (~1.2 MB each).  Cap the
+    # number of category pages fetched.
+    max_cutshort_pages: int = 3
     # Workday's search is fuzzy, so short tokens cover the same ground as the
     # full title list for a fraction of the requests.
     workday_terms: list[str] = field(default_factory=lambda: [
@@ -788,7 +1002,13 @@ class Config:
     robots_check: bool = True
     sites: list[str] = field(
         default_factory=lambda: [
-            "greenhouse", "lever", "ashby", "workday", "google", "google_jobs",
+            "greenhouse", "lever", "ashby", "workday",
+            "smartrecruiters", "workable", "recruitee", "teamtailor",
+            "personio", "breezy",
+            "jobfound", "remotive", "remoteok", "arbeitnow",
+            "weworkremotely", "himalayas", "internshala",
+            "instahyre", "hirist", "cutshort",
+            "google", "google_jobs",
         ]
     )
 
@@ -863,8 +1083,26 @@ class Config:
         cfg.boards_file = Path(
             env_get("BOARDS_FILE", str(cfg.data_dir / "boards.csv"), env_values)
         )
+        cfg.seeds_dir = Path(
+            env_get("SEEDS_DIR", str(cfg.data_dir / "seeds"), env_values)
+        )
+        cfg.state_db_file = Path(
+            env_get("STATE_DB_FILE", str(cfg.data_dir / "state.db"), env_values)
+        )
+        cfg.use_state_db = env_get("USE_STATE_DB", "1", env_values).lower() not in (
+            "0", "false", "no",
+        )
         cfg.out_dir = Path(env_get("OUT_DIR", str(cfg.out_dir), env_values))
         cfg.delay = float(env_get("REQUEST_DELAY", str(cfg.delay), env_values))
+        cfg.board_delay = float(
+            env_get("BOARD_DELAY", str(cfg.board_delay), env_values)
+        )
+        cfg.board_jitter = float(
+            env_get("BOARD_JITTER", str(cfg.board_jitter), env_values)
+        )
+        cfg.delay_jitter = float(
+            env_get("DELAY_JITTER", str(cfg.delay_jitter), env_values)
+        )
         cfg.timeout = int(env_get("HTTP_TIMEOUT", str(cfg.timeout), env_values))
         cfg.workers = max(
             1, int(env_get("SCRAPE_WORKERS", str(cfg.workers), env_values))
@@ -904,11 +1142,52 @@ class Config:
         cfg.require_location_match = env_get(
             "REQUIRE_LOCATION_MATCH", "1", env_values
         ).lower() not in ("0", "false", "no")
+        cfg.india_only = env_get("INDIA_ONLY", "1", env_values).lower() not in (
+            "0", "false", "no",
+        )
         cfg.persist_boards = env_get("PERSIST_BOARDS", "1", env_values).lower() not in (
             "0", "false", "no",
         )
         cfg.max_workday_details = int(
             env_get("MAX_WORKDAY_DETAILS", str(cfg.max_workday_details), env_values)
+        )
+        cfg.max_smartrecruiters_details = int(
+            env_get(
+                "MAX_SMARTRECRUITERS_DETAILS",
+                str(cfg.max_smartrecruiters_details),
+                env_values,
+            )
+        )
+        cfg.max_feed_jobs = int(
+            env_get("MAX_FEED_JOBS", str(cfg.max_feed_jobs), env_values)
+        )
+        cfg.max_internshala_queries = int(
+            env_get(
+                "MAX_INTERNSHALA_QUERIES",
+                str(cfg.max_internshala_queries),
+                env_values,
+            )
+        )
+        cfg.max_instahyre_jobs = int(
+            env_get(
+                "MAX_INSTAHYRE_JOBS",
+                str(cfg.max_instahyre_jobs),
+                env_values,
+            )
+        )
+        cfg.max_hirist_queries = int(
+            env_get(
+                "MAX_HIRIST_QUERIES",
+                str(cfg.max_hirist_queries),
+                env_values,
+            )
+        )
+        cfg.max_cutshort_pages = int(
+            env_get(
+                "MAX_CUTSHORT_PAGES",
+                str(cfg.max_cutshort_pages),
+                env_values,
+            )
         )
         workday_terms = env_get("WORKDAY_TERMS", "", env_values)
         if workday_terms:
@@ -998,6 +1277,10 @@ class Config:
             cfg.workers = max(1, args.workers)
         if getattr(args, "no_raw_cache", False):
             cfg.use_raw_cache = False
+        if getattr(args, "no_state_db", False):
+            cfg.use_state_db = False
+        if getattr(args, "no_india_only", False):
+            cfg.india_only = False
         if getattr(args, "no_robots_check", False):
             cfg.robots_check = False
         if getattr(args, "quick", False):
@@ -1015,6 +1298,13 @@ class Client:
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
         self.raw_cache = RawCache(cfg.raw_cache_dir, cfg.raw_cache_hours, cfg.use_raw_cache)
+        # The persistent job-state store is optional so a --no-state-db run
+        # behaves exactly like the pre-delta scraper.
+        self.store = (
+            StateStore(cfg.state_db_file, hours=24, enabled=cfg.use_state_db)
+            if cfg.use_state_db
+            else None
+        )
         self._local = threading.local()
         self._lock = threading.Lock()
         self._last_request = 0.0
@@ -1049,14 +1339,37 @@ class Client:
             self._local.session = session
         return session
 
-    def _throttle(self) -> None:
+    def _throttle(self, host: str = "") -> None:
         # A single global clock keeps the configured delay across all workers.
+        # Board APIs get a short delay; search hosts (Google / SerpAPI / DDG)
+        # keep the full, polite REQUEST_DELAY.
+        base, jitter = self._delay_for(host)
+        target = base + (random.uniform(0.0, jitter) if jitter > 0 else 0.0)
         with self._lock:
-            wait = self.cfg.delay - (time.monotonic() - self._last_request)
-            if wait > 0:
-                time.sleep(wait)
+            elapsed = time.monotonic() - self._last_request
+            if elapsed < target:
+                time.sleep(target - elapsed)
             self._last_request = time.monotonic()
             self.request_count += 1
+
+    # Hosts that punish rapid requests (search engines and repost boards).
+    SENSITIVE_HOST_PARTS = (
+        "google.",
+        "serpapi.com",
+        "duckduckgo.com",
+        "linkedin.com",
+        "naukri.com",
+        "indeed.com",
+    )
+
+    def is_sensitive_host(self, host: str) -> bool:
+        host = (host or "").lower()
+        return any(part in host for part in self.SENSITIVE_HOST_PARTS)
+
+    def _delay_for(self, host: str) -> tuple[float, float]:
+        if self.is_sensitive_host(host):
+            return (self.cfg.delay, self.cfg.delay_jitter)
+        return (self.cfg.board_delay, self.cfg.board_jitter)
 
     def _proxies(self) -> dict[str, str] | None:
         if not self.cfg.proxy:
@@ -1064,7 +1377,7 @@ class Client:
         return {"http": self.cfg.proxy, "https": self.cfg.proxy}
 
     def get(self, url: str, **kwargs: Any) -> requests.Response:
-        self._throttle()
+        self._throttle(urlparse(url).netloc)
         kwargs.setdefault("timeout", self.cfg.timeout)
         proxies = self._proxies()
         if proxies:
@@ -1080,7 +1393,7 @@ class Client:
         return self.get(url).json()
 
     def post_json(self, url: str, payload: Any) -> Any:
-        self._throttle()
+        self._throttle(urlparse(url).netloc)
         kwargs: dict[str, Any] = {"json": payload, "timeout": self.cfg.timeout}
         proxies = self._proxies()
         if proxies:
@@ -1134,6 +1447,7 @@ class Job:
     job_id: str = ""
     job_url: str = ""
     apply_url: str = ""
+    form_url: str = ""
     source_page: str = ""
     description: str = ""
     country: str = ""
@@ -1145,6 +1459,12 @@ class Job:
     retrieved_at_local: str = ""
     country_hint: str = ""
     city_hint: str = ""
+    # The board/tenant the row came from (used by the seen-jobs store to scope
+    # closures).  Feeds and query sources use a pseudo-board such as "feed".
+    board: str = ""
+    # True when this fingerprint was not present in the previous run's store.
+    is_new: bool = False
+    fingerprint: str = ""
 
     def as_row(self) -> dict[str, str]:
         return {
@@ -1163,12 +1483,48 @@ class Job:
             "JOB ID": self.job_id,
             "JOB URL": self.job_url,
             "APPLY URL": self.apply_url,
+            "GOOGLE FORM": self.form_url,
             "SOURCE PAGE": self.source_page,
             "RETRIEVED AT (UTC)": self.retrieved_at_utc,
             "RETRIEVED AT (LOCAL)": self.retrieved_at_local,
             "MATCHED TITLE KEYWORD": self.matched_title,
             "MATCHED LOCATION KEYWORD": self.matched_location,
+            "NEW THIS RUN": "1" if self.is_new else "",
             "DESCRIPTION": self.description,
+        }
+
+    def content_hash(self) -> str:
+        """Stable hash of the fields that matter for change detection."""
+        raw = "\n".join([
+            self.title or "",
+            self.company or "",
+            self.location_raw or "",
+            self.apply_url or "",
+            (self.description or "")[:2000],
+        ])
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+    def state_entry(self) -> dict[str, Any]:
+        """The row shape the SQLite state store persists and diffs."""
+        fingerprint = self.fingerprint or job_fingerprint(
+            self.site, self.job_id, self.apply_url, self.job_url,
+            self.title, self.company,
+        )
+        self.fingerprint = fingerprint
+        return {
+            "fingerprint": fingerprint,
+            "site": self.site,
+            "board": self.board or self.site,
+            "job_id": self.job_id,
+            "company": self.company,
+            "title": self.title,
+            "location_raw": self.location_raw,
+            "country": self.country,
+            "city": self.city,
+            "apply_url": self.apply_url,
+            "job_url": self.job_url,
+            "content_hash": self.content_hash(),
+            "row_json": json.dumps(self.as_row(), ensure_ascii=False),
         }
 
 
@@ -1415,6 +1771,41 @@ def board_key_from_url(url: str) -> tuple[str, str] | None:
             site = parts[-1]
         if site and not WORKDAY_REQUISITION_RE.search(site):
             return "workday", f"{host}/{site}"
+
+    if host.endswith("smartrecruiters.com"):
+        # https://jobs.smartrecruiters.com/{company}/{posting-id}-{slug}
+        if parts and parts[0].lower() not in {"www", "api"}:
+            return "smartrecruiters", parts[0]
+
+    if host == "apply.workable.com":
+        # https://apply.workable.com/{account}/j/{shortcode}
+        if parts and parts[0].lower() not in {"j", "api", "www"}:
+            return "workable", parts[0]
+    if host.endswith(".workable.com"):
+        sub = host[: -len(".workable.com")]
+        if sub and sub not in {"www", "apply", "api"}:
+            return "workable", sub
+
+    if host.endswith(".recruitee.com"):
+        sub = host[: -len(".recruitee.com")]
+        if sub and sub not in {"www", "api"}:
+            return "recruitee", sub
+
+    if host.endswith(".teamtailor.com"):
+        sub = host[: -len(".teamtailor.com")]
+        if sub and sub not in {"www", "api"}:
+            return "teamtailor", sub
+
+    for suffix in (".jobs.personio.de", ".jobs.personio.com"):
+        if host.endswith(suffix):
+            sub = host[: -len(suffix)]
+            if sub and sub not in {"www", "api"}:
+                return "personio", sub
+
+    if host.endswith(".breezy.hr"):
+        sub = host[: -len(".breezy.hr")]
+        if sub and sub not in {"www", "api", "marketing"}:
+            return "breezy", sub
     return None
 
 
@@ -1566,14 +1957,50 @@ def discover_boards(
 # --------------------------------------------------------------------------- #
 # Board list persistence
 # --------------------------------------------------------------------------- #
+def load_seed_packs(seeds_dir: Path) -> dict[str, list[str]]:
+    """Read every ``data/seeds/*.csv`` pack into ``{site: [board]}``.
+
+    A seed pack is a curated list of boards that is merged into the board list
+    on every run, so coverage grows without spending search credits.  Rows for
+    aggregator boards are dropped, exactly as they are in the main cache.
+    """
+    packs: dict[str, list[str]] = {}
+    if not seeds_dir or not seeds_dir.is_dir():
+        return packs
+    for path in sorted(seeds_dir.glob("*.csv")):
+        try:
+            with path.open("r", encoding="utf-8-sig", newline="") as handle:
+                rows = list(csv.DictReader(handle))
+        except OSError:
+            continue
+        for row in rows:
+            site = (row.get("site") or "").strip().lower()
+            board = (row.get("board") or "").strip()
+            if not site or not board:
+                continue
+            if (site, board.lower()) in AGGREGATOR_BOARDS:
+                continue
+            bucket = packs.setdefault(site, [])
+            if board not in bucket:
+                bucket.append(board)
+    return packs
+
+
 def load_boards_file(path: Path, cfg: Config) -> dict[str, list[str]]:
-    """Seed list first (curated, known to work), then the accumulated cache."""
+    """Curated seeds first, then the seed packs, then the accumulated cache."""
     boards: dict[str, list[str]] = {site: [] for site in cfg.sites}
-    for site, seeds in SEED_BOARDS.items():
+
+    def add(site: str, board: str) -> None:
         boards.setdefault(site, [])
+        if board not in boards[site]:
+            boards[site].append(board)
+
+    for site, seeds in SEED_BOARDS.items():
         for seed in seeds:
-            if seed not in boards[site]:
-                boards[site].append(seed)
+            add(site, seed)
+    for site, seeds in load_seed_packs(cfg.seeds_dir).items():
+        for seed in seeds:
+            add(site, seed)
     if path.is_file():
         # utf-8-sig so a BOM written by another tool does not hide the header.
         with path.open("r", encoding="utf-8-sig", newline="") as handle:
@@ -1581,10 +2008,39 @@ def load_boards_file(path: Path, cfg: Config) -> dict[str, list[str]]:
                 site = (row.get("site") or "").strip().lower()
                 board = (row.get("board") or "").strip()
                 if site and board and (site, board.lower()) not in AGGREGATOR_BOARDS:
-                    boards.setdefault(site, [])
-                    if board not in boards[site]:
-                        boards[site].append(board)
+                    add(site, board)
     return boards
+
+
+def harvest_boards_from_jobs(
+    jobs: Iterable[Job], cfg: Config, store: StateStore | None = None
+) -> dict[str, list[str]]:
+    """Turn employer apply links on scraped jobs into new board candidates.
+
+    A Google Jobs / feed row often applies through the employer's own ATS
+    (Greenhouse, Lever, Ashby, ...).  Those links name a board we can scrape
+    directly next run, which is free coverage: no search credits, no guessing.
+    """
+    found: dict[str, list[str]] = {}
+    enabled = set(cfg.sites)
+    for job in jobs:
+        for url in (job.apply_url, job.job_url):
+            if not url:
+                continue
+            mapped = board_key_from_url(url)
+            if not mapped:
+                continue
+            site, board = mapped
+            if not board or site not in BOARD_SITES or site not in enabled:
+                continue
+            if (site, board.lower()) in AGGREGATOR_BOARDS:
+                continue
+            bucket = found.setdefault(site, [])
+            if board not in bucket:
+                bucket.append(board)
+    if store is not None and found:
+        store.upsert_boards(found, source="harvest")
+    return found
 
 
 def save_boards_file(path: Path, boards: dict[str, list[str]]) -> None:
@@ -1631,8 +2087,10 @@ def fetch_greenhouse(client: Client, board: str) -> list[Job]:
             job_id=job_id,
             job_url=absolute,
             apply_url=f"{absolute}#app",
+            form_url=extract_google_form_url(item.get("content")),
             source_page=source_page,
             description=html_to_text(item.get("content")),
+            board=board,
             retrieved_at_utc=stamp_utc,
             retrieved_at_local=stamp_local,
         ))
@@ -1672,8 +2130,10 @@ def fetch_lever(client: Client, board: str) -> list[Job]:
             job_id=str(item.get("id", "")),
             job_url=item.get("hostedUrl", "") or "",
             apply_url=item.get("applyUrl", "") or "",
+            form_url=extract_google_form_url(description),
             source_page=source_page,
             description=html_to_text(description),
+            board=board,
             retrieved_at_utc=stamp_utc,
             retrieved_at_local=stamp_local,
         ))
@@ -1716,8 +2176,386 @@ def fetch_ashby(client: Client, board: str) -> list[Job]:
             job_id=str(item.get("id", "")),
             job_url=job_url,
             apply_url=apply_url,
+            form_url=extract_google_form_url(item.get("descriptionPlain")),
             source_page=source_page,
             description=html_to_text(item.get("descriptionPlain")),
+            board=board,
+            retrieved_at_utc=stamp_utc,
+            retrieved_at_local=stamp_local,
+        ))
+    return jobs
+
+
+def fetch_smartrecruiters(client: Client, board: str, cfg: Config) -> list[Job]:
+    """Read a SmartRecruiters board (public postings API).
+
+    The list endpoint carries the metadata; the per-posting endpoint carries the
+    description.  Details are fetched only for titles that already match, so a
+    board with 200 postings costs a handful of extra requests instead of 200.
+    """
+    base = f"https://api.smartrecruiters.com/v1/companies/{quote(board)}"
+    try:
+        data = client.get_json_cached(base + "/postings?limit=100")
+    except Exception as exc:  # noqa: BLE001
+        print(f"    [smartrecruiters] {board}: {exc}")
+        return []
+    postings = data.get("content") or []
+
+    def title_related(title: str) -> bool:
+        return any(matches_keyword(title, keyword) for keyword in cfg.titles)
+
+    targets = [item for item in postings if title_related(item.get("name", "") or "")]
+    targets = targets[: cfg.max_smartrecruiters_details]
+    details: dict[str, dict[str, Any]] = {}
+
+    def fetch_detail(item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        posting_id = str(item.get("id", ""))
+        try:
+            return posting_id, client.get_json_cached(f"{base}/postings/{posting_id}")
+        except Exception as exc:  # noqa: BLE001
+            print(f"    [smartrecruiters] {board} detail {posting_id}: {exc}")
+            return posting_id, {}
+
+    if targets:
+        with ThreadPoolExecutor(max_workers=max(1, min(cfg.workers, len(targets)))) as pool:
+            for posting_id, detail in pool.map(fetch_detail, targets):
+                details[posting_id] = detail
+
+    stamp = now_utc()
+    stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
+    source_page = f"https://jobs.smartrecruiters.com/{board}"
+    jobs: list[Job] = []
+    for item in postings:
+        posting_id = str(item.get("id", ""))
+        detail = details.get(posting_id, {})
+        sections = ((detail.get("jobAd") or {}).get("sections") or {})
+        description = "\n".join(
+            str((section or {}).get("text") or "")
+            for section in sections.values()
+            if isinstance(section, dict)
+        )
+        location = item.get("location") or {}
+        location_parts = [
+            location.get("city"),
+            location.get("region"),
+            location.get("country"),
+        ]
+        if location.get("remote"):
+            location_parts.append("Remote")
+        location_raw = ", ".join(str(part) for part in location_parts if part)
+        posted = parse_date_any(item.get("releasedDate"))
+        employment = item.get("typeOfEmployment") or {}
+        job_url = detail.get("postingUrl") or (
+            f"https://jobs.smartrecruiters.com/{board}/{posting_id}"
+        )
+        apply_url = detail.get("applyUrl") or job_url
+        jobs.append(Job(
+            site="smartrecruiters",
+            title=item.get("name", "") or "",
+            company=(item.get("company") or {}).get("name") or board,
+            location_raw=location_raw,
+            employment_type=(
+                employment.get("label", "") if isinstance(employment, dict) else str(employment)
+            ),
+            posted_at_utc=iso_utc(posted),
+            posted_date=posted.date().isoformat() if posted else "",
+            source_posted_text=item.get("releasedDate") or "",
+            job_id=posting_id,
+            job_url=job_url,
+            apply_url=apply_url,
+            form_url=extract_google_form_url(description),
+            source_page=source_page,
+            description=html_to_text(description),
+            board=board,
+            retrieved_at_utc=stamp_utc,
+            retrieved_at_local=stamp_local,
+        ))
+    return jobs
+
+
+def fetch_workable(client: Client, board: str) -> list[Job]:
+    """Read a Workable board through its public widget JSON."""
+    url = f"https://apply.workable.com/api/v1/widget/accounts/{quote(board)}?details=true"
+    try:
+        data = client.get_json_cached(url)
+    except Exception as exc:  # noqa: BLE001
+        print(f"    [workable] {board}: {exc}")
+        return []
+    stamp = now_utc()
+    stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
+    source_page = f"https://apply.workable.com/{board}/"
+    jobs: list[Job] = []
+    for item in data.get("jobs") or []:
+        location_parts: list[str] = []
+        for loc in item.get("locations") or []:
+            if not isinstance(loc, dict):
+                continue
+            joined = ", ".join(
+                str(part) for part in (loc.get("city"), loc.get("region"), loc.get("country")) if part
+            )
+            if joined and joined not in location_parts:
+                location_parts.append(joined)
+        if not location_parts:
+            joined = ", ".join(
+                str(part)
+                for part in (item.get("city"), item.get("state"), item.get("country"))
+                if part
+            )
+            if joined:
+                location_parts.append(joined)
+        if item.get("telecommuting"):
+            location_parts.append("Remote")
+        location_raw = ", ".join(location_parts)
+        posted = parse_date_any(item.get("published_on") or item.get("created_at"))
+        job_url = item.get("url") or item.get("shortlink") or ""
+        apply_url = item.get("application_url") or job_url
+        jobs.append(Job(
+            site="workable",
+            title=item.get("title", "") or "",
+            company=(data.get("name") or board),
+            location_raw=location_raw,
+            employment_type=item.get("employment_type", "") or "",
+            posted_at_utc=iso_utc(posted),
+            posted_date=posted.date().isoformat() if posted else "",
+            source_posted_text=str(item.get("published_on") or item.get("created_at") or ""),
+            job_id=str(item.get("shortcode") or item.get("code") or ""),
+            job_url=job_url,
+            apply_url=apply_url,
+            form_url=extract_google_form_url(item.get("description")),
+            source_page=source_page,
+            description=html_to_text(item.get("description")),
+            board=board,
+            retrieved_at_utc=stamp_utc,
+            retrieved_at_local=stamp_local,
+        ))
+    return jobs
+
+
+def fetch_recruitee(client: Client, board: str) -> list[Job]:
+    """Read a Recruitee board (public offers API)."""
+    url = f"https://{board}.recruitee.com/api/offers/"
+    try:
+        data = client.get_json_cached(url)
+    except Exception as exc:  # noqa: BLE001
+        print(f"    [recruitee] {board}: {exc}")
+        return []
+    stamp = now_utc()
+    stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
+    source_page = f"https://{board}.recruitee.com/"
+    jobs: list[Job] = []
+    for item in data.get("offers") or []:
+        location_parts: list[str] = []
+        for loc in item.get("locations") or []:
+            if not isinstance(loc, dict):
+                continue
+            name = loc.get("name") or ", ".join(
+                str(part) for part in (loc.get("city"), loc.get("country")) if part
+            )
+            if name and name not in location_parts:
+                location_parts.append(name)
+        if not location_parts:
+            fallback = item.get("location") or item.get("city") or ""
+            if fallback:
+                location_parts.append(str(fallback))
+        if item.get("remote"):
+            location_parts.append("Remote")
+        location_raw = ", ".join(location_parts)
+        posted = parse_date_any(item.get("published_at") or item.get("created_at"))
+        description = "\n".join(
+            str(part or "")
+            for part in (item.get("description"), item.get("requirements"))
+            if part
+        )
+        job_url = item.get("careers_url") or (
+            f"https://{board}.recruitee.com/o/{item.get('slug', '')}"
+        )
+        apply_url = item.get("careers_apply_url") or job_url
+        jobs.append(Job(
+            site="recruitee",
+            title=item.get("title", "") or "",
+            company=item.get("company_name") or board,
+            location_raw=location_raw,
+            employment_type=item.get("employment_type_code", "") or "",
+            posted_at_utc=iso_utc(posted),
+            posted_date=posted.date().isoformat() if posted else "",
+            source_posted_text=str(item.get("published_at") or item.get("created_at") or ""),
+            job_id=str(item.get("id") or item.get("guid") or ""),
+            job_url=job_url,
+            apply_url=apply_url,
+            form_url=extract_google_form_url(description),
+            source_page=source_page,
+            description=html_to_text(description),
+            board=board,
+            retrieved_at_utc=stamp_utc,
+            retrieved_at_local=stamp_local,
+        ))
+    return jobs
+
+
+def fetch_teamtailor(client: Client, board: str) -> list[Job]:
+    """Read a Teamtailor board (public JSON Feed with a schema.org JobPosting)."""
+    url = f"https://{board}.teamtailor.com/jobs.json"
+    try:
+        data = client.get_json_cached(url)
+    except Exception as exc:  # noqa: BLE001
+        print(f"    [teamtailor] {board}: {exc}")
+        return []
+    stamp = now_utc()
+    stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
+    source_page = f"https://{board}.teamtailor.com/jobs"
+    jobs: list[Job] = []
+    for item in data.get("items") or []:
+        posting = item.get("_jobposting") or {}
+        if isinstance(posting, list):
+            posting = posting[0] if posting else {}
+        location = posting.get("jobLocation") or {}
+        if isinstance(location, list):
+            location = location[0] if location else {}
+        address = (location.get("address") or {}) if isinstance(location, dict) else {}
+        location_parts = [
+            address.get("addressLocality"),
+            address.get("addressRegion"),
+            address.get("addressCountry"),
+        ]
+        if posting.get("jobLocationType") == "TELECOMMUTE":
+            location_parts.append("Remote")
+        location_raw = ", ".join(str(part) for part in location_parts if part)
+        posted = parse_date_any(item.get("date_published"))
+        employment = posting.get("employmentType") or ""
+        if isinstance(employment, list):
+            employment = ", ".join(str(part) for part in employment)
+        description = item.get("content_html") or ""
+        job_url = item.get("url") or ""
+        jobs.append(Job(
+            site="teamtailor",
+            title=item.get("title", "") or "",
+            company=(posting.get("hiringOrganization") or {}).get("name") or board,
+            location_raw=location_raw,
+            employment_type=str(employment),
+            posted_at_utc=iso_utc(posted),
+            posted_date=posted.date().isoformat() if posted else "",
+            source_posted_text=item.get("date_published") or "",
+            job_id=str(item.get("id") or ""),
+            job_url=job_url,
+            apply_url=job_url,
+            form_url=extract_google_form_url(description),
+            source_page=source_page,
+            description=html_to_text(description),
+            board=board,
+            retrieved_at_utc=stamp_utc,
+            retrieved_at_local=stamp_local,
+        ))
+    return jobs
+
+
+def fetch_personio(client: Client, board: str) -> list[Job]:
+    """Read a Personio career site (public XML feed)."""
+    body = ""
+    base = ""
+    for tld in (".de", ".com"):
+        base = f"https://{board}.jobs.personio{tld}"
+        try:
+            body = client.get_text_cached(base + "/xml")
+            break
+        except Exception:  # noqa: BLE001 - try the other TLD
+            continue
+    if not body:
+        print(f"    [personio] {board}: no XML feed")
+        return []
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError as exc:
+        print(f"    [personio] {board}: invalid XML: {exc}")
+        return []
+    stamp = now_utc()
+    stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
+    jobs: list[Job] = []
+    for position in root.findall("position"):
+        position_id = position.findtext("id") or ""
+        descriptions = []
+        for block in position.findall("jobDescriptions/jobDescription"):
+            name = block.findtext("name") or ""
+            # The value wraps the actual copy in HTML (<value><p>...</p></value>),
+            # so findtext() returns "" and itertext() is needed.
+            value_node = block.find("value")
+            value = "".join(value_node.itertext()).strip() if value_node is not None else ""
+            descriptions.append(f"{name}\n{value}" if name else value)
+        description = "\n".join(descriptions)
+        posted = parse_date_any(position.findtext("createdAt"))
+        job_url = f"{base}/job/{position_id}"
+        jobs.append(Job(
+            site="personio",
+            title=position.findtext("name") or "",
+            company=position.findtext("subcompany") or board,
+            location_raw=position.findtext("office") or "",
+            employment_type=(
+                position.findtext("employmentType")
+                or position.findtext("schedule")
+                or ""
+            ),
+            posted_at_utc=iso_utc(posted),
+            posted_date=posted.date().isoformat() if posted else "",
+            source_posted_text=position.findtext("createdAt") or "",
+            job_id=position_id,
+            job_url=job_url,
+            apply_url=job_url,
+            form_url=extract_google_form_url(description),
+            source_page=base,
+            description=html_to_text(description),
+            board=board,
+            retrieved_at_utc=stamp_utc,
+            retrieved_at_local=stamp_local,
+        ))
+    return jobs
+
+
+def fetch_breezy(client: Client, board: str) -> list[Job]:
+    """Read a Breezy HR board (public JSON list)."""
+    url = f"https://{board}.breezy.hr/json"
+    try:
+        data = client.get_json_cached(url)
+    except Exception as exc:  # noqa: BLE001
+        print(f"    [breezy] {board}: {exc}")
+        return []
+    if not isinstance(data, list):
+        return []
+    stamp = now_utc()
+    stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
+    source_page = f"https://{board}.breezy.hr/"
+    jobs: list[Job] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        location = item.get("location") or {}
+        country = (location.get("country") or {}).get("name") if isinstance(location.get("country"), dict) else ""
+        state = (location.get("state") or {}).get("name") if isinstance(location.get("state"), dict) else ""
+        location_parts = [location.get("city"), state, country]
+        if location.get("is_remote"):
+            location_parts.append("Remote")
+        location_raw = location.get("name") or ", ".join(
+            str(part) for part in location_parts if part
+        )
+        posted = parse_date_any(item.get("published_date"))
+        employment = item.get("type") or {}
+        job_url = item.get("url") or ""
+        jobs.append(Job(
+            site="breezy",
+            title=item.get("name", "") or "",
+            company=(item.get("company") or {}).get("name") or board,
+            location_raw=location_raw,
+            employment_type=(
+                employment.get("name", "") if isinstance(employment, dict) else str(employment)
+            ),
+            posted_at_utc=iso_utc(posted),
+            posted_date=posted.date().isoformat() if posted else "",
+            source_posted_text=item.get("published_date") or "",
+            job_id=str(item.get("id") or item.get("friendly_id") or ""),
+            job_url=job_url,
+            apply_url=job_url,
+            form_url="",
+            source_page=source_page,
+            description="",
+            board=board,
             retrieved_at_utc=stamp_utc,
             retrieved_at_local=stamp_local,
         ))
@@ -1835,13 +2673,928 @@ def fetch_workday(client: Client, board: str, cfg: Config) -> list[Job]:
             job_id=str(detail.get("jobReqId") or detail.get("jobPostingId") or path),
             job_url=job_link,
             apply_url=job_link.rstrip("/") + "/apply",
+            form_url=extract_google_form_url(detail.get("jobDescription")),
             source_page=source_page,
             description=html_to_text(detail.get("jobDescription")),
             country_hint=country_hint,
             city_hint=city_hint,
+            board=board,
             retrieved_at_utc=stamp_utc,
             retrieved_at_local=stamp_local,
         ))
+    return jobs
+
+
+# --------------------------------------------------------------------------- #
+# jobfound.org
+# --------------------------------------------------------------------------- #
+JOBFOUND_FEED_URL = "https://jobfound.org/feeds/jobs"
+JOBFOUND_ATOM = "{http://www.w3.org/2005/Atom}"
+
+
+def strip_jobfound_tracking(url: str) -> str:
+    """Drop jobfound's referral tags from an apply URL.
+
+    The feed appends tags like ``source=jobfound.org`` (and passes the same
+    value through ATS-specific names such as ``gh_src``) to every outbound
+    link.  They are not part of the employer's URL, and leaving them in place
+    would stop the same posting from de-duplicating against the employer's own
+    board.
+    """
+    if not url:
+        return ""
+    parts = urlsplit(url)
+    if not parts.query:
+        return url
+    # Work on the raw query pairs so every other parameter keeps its exact
+    # encoding - some ATS links carry signatures that re-encoding would break.
+    pairs = parts.query.split("&")
+    kept = [
+        pair
+        for pair in pairs
+        if unquote(pair.partition("=")[2]).strip().lower() != "jobfound.org"
+    ]
+    if len(kept) == len(pairs):
+        return url
+    return urlunsplit(
+        (parts.scheme, parts.netloc, parts.path, "&".join(kept), parts.fragment)
+    )
+
+
+def parse_jobfound_feed(body: str) -> list[Job]:
+    """Turn jobfound.org's Atom feed into job records.
+
+    Each entry carries the employer's own apply link (``rel="related"`` with
+    ``title="Apply"``), the jobfound landing page, the company name, a real
+    published timestamp and the full posting HTML.  Location, job type and
+    experience arrive as ``<category>`` tags.
+    """
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError as exc:
+        print(f"    [jobfound] feed is not valid XML: {exc}")
+        return []
+
+    stamp = now_utc()
+    stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
+    jobs: list[Job] = []
+    for entry in root.findall(f"{JOBFOUND_ATOM}entry"):
+        title = (entry.findtext(f"{JOBFOUND_ATOM}title") or "").strip()
+        if not title:
+            continue
+
+        job_url = ""
+        apply_url = ""
+        for link in entry.findall(f"{JOBFOUND_ATOM}link"):
+            href = (link.get("href") or "").strip()
+            if not href:
+                continue
+            rel = (link.get("rel") or "alternate").strip().lower()
+            if rel == "related" and (link.get("title") or "").strip().lower() == "apply":
+                apply_url = href
+            elif rel == "alternate" and not job_url:
+                job_url = href
+        apply_url = strip_jobfound_tracking(apply_url)
+        # The jobfound page is a "go to the source" redirect, so it is still a
+        # usable apply link when the employer URL is missing.
+        job_url = job_url or apply_url
+        apply_url = apply_url or job_url
+        if not job_url:
+            continue
+
+        locations: list[str] = []
+        employment_type = ""
+        for category in entry.findall(f"{JOBFOUND_ATOM}category"):
+            term = (category.get("term") or "").strip()
+            label = (category.get("label") or "").strip()
+            lowered = term.lower()
+            if lowered.startswith("location:"):
+                place = term.split(":", 1)[1].strip()
+                if place and place not in locations:
+                    locations.append(place)
+            elif label.lower().startswith("job type:"):
+                employment_type = label.split(":", 1)[1].strip()
+        location_raw = ", ".join(locations)
+
+        # The feed only tags the country, but jobfound's own URL slug carries
+        # the city ("...-ai-engineer-bengaluru-india-8-november-2026").  Use it
+        # as a hint so CITY is filled in without inventing a LOCATION (RAW).
+        slug_words = unquote(urlparse(job_url).path).replace("-", " ").replace("_", " ")
+        city_hint = next(
+            (
+                city
+                for city in sorted(CITY_NAMES, key=len, reverse=True)
+                if re.search(rf"\b{re.escape(city)}\b", slug_words, re.IGNORECASE)
+            ),
+            "",
+        )
+
+        content = (
+            entry.findtext(f"{JOBFOUND_ATOM}content")
+            or entry.findtext(f"{JOBFOUND_ATOM}summary")
+            or ""
+        )
+        posted_text = (
+            entry.findtext(f"{JOBFOUND_ATOM}published")
+            or entry.findtext(f"{JOBFOUND_ATOM}updated")
+            or ""
+        )
+        posted = parse_iso(posted_text)
+        entry_id = (entry.findtext(f"{JOBFOUND_ATOM}id") or "").strip()
+        job_id = entry_id.rsplit(":", 1)[-1] if entry_id else ""
+
+        jobs.append(Job(
+            site="jobfound",
+            title=title,
+            company=(entry.findtext(f"{JOBFOUND_ATOM}author/{JOBFOUND_ATOM}name") or "").strip(),
+            location_raw=location_raw,
+            employment_type=employment_type,
+            posted_at_utc=iso_utc(posted),
+            posted_date=posted.date().isoformat() if posted else "",
+            source_posted_text=posted_text,
+            job_id=job_id,
+            job_url=job_url,
+            apply_url=apply_url,
+            form_url=extract_google_form_url(content),
+            source_page="https://jobfound.org",
+            description=html_to_text(content),
+            city_hint=city_hint,
+            board="feed",
+            retrieved_at_utc=stamp_utc,
+            retrieved_at_local=stamp_local,
+        ))
+    return jobs
+
+
+def fetch_jobfound(client: Client, board: str = "feed") -> list[Job]:
+    """Read the jobfound.org Atom feed (no raw cache - freshness is the point)."""
+    del board  # one feed covers the whole source
+    try:
+        body = client.get_text(JOBFOUND_FEED_URL)
+    except Exception as exc:  # noqa: BLE001
+        print(f"    [jobfound] feed: {exc}")
+        return []
+    return parse_jobfound_feed(body)
+
+
+# --------------------------------------------------------------------------- #
+# Public remote-job feeds (one request each, no tenant slug)
+# --------------------------------------------------------------------------- #
+REMOTIVE_API_URL = "https://remotive.com/api/remote-jobs?limit=200"
+REMOTEOK_API_URL = "https://remoteok.com/api"
+ARBEITNOW_API_URL = "https://www.arbeitnow.com/api/job-board-api"
+WEWORKREMOTELY_RSS_URL = "https://weworkremotely.com/remote-jobs.rss"
+HIMALAYAS_RSS_URL = "https://himalayas.app/jobs/rss"
+HIMALAYAS_NS = "{https://himalayas.app/ns/jobs}"
+RSS_CONTENT_NS = "{http://purl.org/rss/1.0/modules/content/}"
+
+
+def fetch_remotive(client: Client, board: str = "feed") -> list[Job]:
+    """Read Remotive's public remote-jobs JSON API."""
+    del board
+    try:
+        data = client.get_json(REMOTIVE_API_URL)
+    except Exception as exc:  # noqa: BLE001
+        print(f"    [remotive] feed: {exc}")
+        return []
+    stamp = now_utc()
+    stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
+    jobs: list[Job] = []
+    for item in (data.get("jobs") or [])[: client.cfg.max_feed_jobs]:
+        description = item.get("description") or ""
+        posted = parse_date_any(item.get("publication_date"))
+        jobs.append(Job(
+            site="remotive",
+            title=item.get("title", "") or "",
+            company=item.get("company_name") or "",
+            location_raw=item.get("candidate_required_location") or "Remote",
+            employment_type=item.get("job_type", "") or "",
+            posted_at_utc=iso_utc(posted),
+            posted_date=posted.date().isoformat() if posted else "",
+            source_posted_text=item.get("publication_date") or "",
+            job_id=str(item.get("id") or ""),
+            job_url=item.get("url", "") or "",
+            apply_url=item.get("url", "") or "",
+            form_url=extract_google_form_url(description),
+            source_page=REMOTIVE_API_URL,
+            description=html_to_text(description),
+            board="feed",
+            retrieved_at_utc=stamp_utc,
+            retrieved_at_local=stamp_local,
+        ))
+    return jobs
+
+
+def fetch_remoteok(client: Client, board: str = "feed") -> list[Job]:
+    """Read Remote OK's public JSON API (the first element is a legal notice)."""
+    del board
+    try:
+        data = client.get_json(REMOTEOK_API_URL)
+    except Exception as exc:  # noqa: BLE001
+        print(f"    [remoteok] feed: {exc}")
+        return []
+    if not isinstance(data, list):
+        return []
+    stamp = now_utc()
+    stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
+    jobs: list[Job] = []
+    for item in data:
+        if not isinstance(item, dict) or not item.get("position"):
+            continue
+        if len(jobs) >= client.cfg.max_feed_jobs:
+            break
+        description = item.get("description") or ""
+        posted = parse_date_any(item.get("date")) or epoch_to_utc(item.get("epoch"))
+        location = item.get("location") or ("Remote" if item.get("remote") else "")
+        job_url = item.get("url") or ""
+        apply_url = item.get("apply_url") or job_url
+        jobs.append(Job(
+            site="remoteok",
+            title=item.get("position", "") or "",
+            company=item.get("company") or "",
+            location_raw=location,
+            employment_type="",
+            posted_at_utc=iso_utc(posted),
+            posted_date=posted.date().isoformat() if posted else "",
+            source_posted_text=str(item.get("date") or ""),
+            job_id=str(item.get("id") or ""),
+            job_url=job_url,
+            apply_url=apply_url,
+            form_url=extract_google_form_url(description),
+            source_page=REMOTEOK_API_URL,
+            description=html_to_text(description),
+            board="feed",
+            retrieved_at_utc=stamp_utc,
+            retrieved_at_local=stamp_local,
+        ))
+    return jobs
+
+
+def fetch_arbeitnow(client: Client, board: str = "feed") -> list[Job]:
+    """Read Arbeitnow's public job-board JSON API."""
+    del board
+    try:
+        data = client.get_json(ARBEITNOW_API_URL)
+    except Exception as exc:  # noqa: BLE001
+        print(f"    [arbeitnow] feed: {exc}")
+        return []
+    stamp = now_utc()
+    stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
+    jobs: list[Job] = []
+    for item in (data.get("data") or [])[: client.cfg.max_feed_jobs]:
+        description = item.get("description") or ""
+        posted = parse_date_any(item.get("created_at")) or epoch_to_utc(item.get("created_at"))
+        location = item.get("location") or ("Remote" if item.get("remote") else "")
+        job_types = item.get("job_types") or []
+        job_url = item.get("url") or ""
+        jobs.append(Job(
+            site="arbeitnow",
+            title=item.get("title", "") or "",
+            company=item.get("company_name") or "",
+            location_raw=location,
+            employment_type=", ".join(str(part) for part in job_types if part),
+            posted_at_utc=iso_utc(posted),
+            posted_date=posted.date().isoformat() if posted else "",
+            source_posted_text=str(item.get("created_at") or ""),
+            job_id=str(item.get("slug") or ""),
+            job_url=job_url,
+            apply_url=job_url,
+            form_url=extract_google_form_url(description),
+            source_page=ARBEITNOW_API_URL,
+            description=html_to_text(description),
+            board="feed",
+            retrieved_at_utc=stamp_utc,
+            retrieved_at_local=stamp_local,
+        ))
+    return jobs
+
+
+def fetch_weworkremotely(client: Client, board: str = "feed") -> list[Job]:
+    """Read We Work Remotely's RSS feed."""
+    del board
+    try:
+        body = client.get_text(WEWORKREMOTELY_RSS_URL)
+    except Exception as exc:  # noqa: BLE001
+        print(f"    [weworkremotely] feed: {exc}")
+        return []
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError as exc:
+        print(f"    [weworkremotely] feed is not valid XML: {exc}")
+        return []
+    stamp = now_utc()
+    stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
+    jobs: list[Job] = []
+    for item in root.findall(".//item"):
+        if len(jobs) >= client.cfg.max_feed_jobs:
+            break
+        raw_title = (item.findtext("title") or "").strip()
+        company, separator, role = raw_title.partition(": ")
+        if not separator:
+            company, role = "We Work Remotely", raw_title
+        description = item.findtext("description") or ""
+        link = item.findtext("link") or item.findtext("guid") or ""
+        posted = parse_date_any(item.findtext("pubDate"))
+        location = item.findtext("region") or item.findtext("country") or "Remote"
+        jobs.append(Job(
+            site="weworkremotely",
+            title=role.strip() or raw_title,
+            company=company.strip(),
+            location_raw=location,
+            employment_type=item.findtext("type") or "",
+            posted_at_utc=iso_utc(posted),
+            posted_date=posted.date().isoformat() if posted else "",
+            source_posted_text=item.findtext("pubDate") or "",
+            job_id=item.findtext("guid") or link,
+            job_url=link,
+            apply_url=link,
+            form_url=extract_google_form_url(description),
+            source_page=WEWORKREMOTELY_RSS_URL,
+            description=html_to_text(description),
+            board="feed",
+            retrieved_at_utc=stamp_utc,
+            retrieved_at_local=stamp_local,
+        ))
+    return jobs
+
+
+def fetch_himalayas(client: Client, board: str = "feed") -> list[Job]:
+    """Read Himalayas' RSS feed (custom himalayas.app namespace)."""
+    del board
+    try:
+        body = client.get_text(HIMALAYAS_RSS_URL)
+    except Exception as exc:  # noqa: BLE001
+        print(f"    [himalayas] feed: {exc}")
+        return []
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError as exc:
+        print(f"    [himalayas] feed is not valid XML: {exc}")
+        return []
+    stamp = now_utc()
+    stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
+    jobs: list[Job] = []
+    for item in root.findall(".//item"):
+        if len(jobs) >= client.cfg.max_feed_jobs:
+            break
+        description = (
+            item.findtext(RSS_CONTENT_NS + "encoded")
+            or item.findtext("description")
+            or ""
+        )
+        link = item.findtext("link") or item.findtext("guid") or ""
+        posted = parse_date_any(item.findtext("pubDate"))
+        location = item.findtext(HIMALAYAS_NS + "locationRestriction") or "Remote"
+        jobs.append(Job(
+            site="himalayas",
+            title=item.findtext("title") or "",
+            company=item.findtext(HIMALAYAS_NS + "companyName") or "",
+            location_raw=location,
+            employment_type="",
+            posted_at_utc=iso_utc(posted),
+            posted_date=posted.date().isoformat() if posted else "",
+            source_posted_text=item.findtext("pubDate") or "",
+            job_id=item.findtext("guid") or link,
+            job_url=link,
+            apply_url=link,
+            form_url=extract_google_form_url(description),
+            source_page=HIMALAYAS_RSS_URL,
+            description=html_to_text(description),
+            board="feed",
+            retrieved_at_utc=stamp_utc,
+            retrieved_at_local=stamp_local,
+        ))
+    return jobs
+
+
+INTERNSHALA_BASE = "https://internshala.com"
+# Keyword listing pages are server-rendered and allowed by robots.txt.  Query
+# strings are disallowed (`/*?*`), so pagination is deliberately not followed.
+INTERNSHALA_LISTING_URL = INTERNSHALA_BASE + "/jobs/keywords-{slug}"
+
+
+def _internshala_slug(term: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", (term or "").lower()).strip("-")
+
+
+def _node_text(node: Any) -> str:
+    return node.get_text(" ", strip=True) if node else ""
+
+
+def fetch_internshala(
+    client: Client, board: str = "feed", cfg: Config | None = None
+) -> list[Job]:
+    """Scrape Internshala's public keyword listing pages.
+
+    Internshala has no public JSON API, so this reads the server-rendered HTML
+    card list.  It is India-only by nature, which is why every row carries an
+    ``IN`` country hint.  Only the first page of each keyword is fetched:
+    robots.txt disallows query strings, so ``?page=`` pagination is off limits.
+    """
+    del board
+    cfg = cfg or client.cfg
+    terms = list(
+        dict.fromkeys(term for term in cfg.titles if term)
+    )[: max(1, cfg.max_internshala_queries)]
+    stamp = now_utc()
+    stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
+    jobs: list[Job] = []
+    seen_ids: set[str] = set()
+
+    for term in terms:
+        slug = _internshala_slug(term)
+        if not slug:
+            continue
+        url = INTERNSHALA_LISTING_URL.format(slug=slug)
+        try:
+            body = client.get_text(url)
+        except Exception as exc:  # noqa: BLE001
+            print(f"    [internshala] {term}: {exc}")
+            continue
+        try:
+            soup = BeautifulSoup(body, "html.parser")
+        except Exception as exc:  # noqa: BLE001
+            print(f"    [internshala] {term}: cannot parse HTML: {exc}")
+            continue
+
+        for card in soup.select("div.individual_internship"):
+            href = (card.get("data-href") or "").strip()
+            title = _node_text(card.select_one(".job-internship-name a"))
+            if not href or not title:
+                continue
+            job_id = (card.get("internshipid") or "").strip()
+            if not job_id:
+                job_id = href.rstrip("/").rsplit("-", 1)[-1]
+            if job_id in seen_ids:
+                continue
+            seen_ids.add(job_id)
+
+            locations = [
+                _node_text(anchor)
+                for anchor in card.select(".locations a")
+                if _node_text(anchor)
+            ]
+            # Internshala only lists Indian roles; make that explicit so the
+            # India-only gate never has to guess.
+            location_raw = ", ".join(locations) + ", India" if locations else "India"
+            employment = (card.get("employment_type") or "").strip()
+            status = " ".join(
+                _node_text(span) for span in card.select(".status-li span")
+            ).strip()
+            if not employment:
+                employment = status
+            salary = _node_text(card.select_one(".stipend")) or _node_text(
+                card.select_one(".salary")
+            )
+            about = _node_text(card.select_one(".about_job .text"))
+            skills = [
+                _node_text(skill)
+                for skill in card.select(".job_skills .job_skill")
+                if _node_text(skill)
+            ]
+            description = about
+            if skills:
+                description = f"{description}\nSkills: {', '.join(skills)}".strip()
+            if salary:
+                description = f"{description}\nStipend/Salary: {salary}".strip()
+
+            posted_text = _node_text(card.select_one(".color-labels span"))
+            posted = relative_posted_to_datetime(posted_text, stamp)
+            job_url = (
+                INTERNSHALA_BASE + href if href.startswith("/") else href
+            )
+            jobs.append(Job(
+                site="internshala",
+                title=title,
+                company=_node_text(card.select_one(".company-name")) or "Internshala",
+                location_raw=location_raw,
+                employment_type=employment,
+                posted_at_utc=iso_utc(posted),
+                posted_date=posted.date().isoformat() if posted else "",
+                source_posted_text=posted_text,
+                job_id=job_id,
+                job_url=job_url,
+                apply_url=job_url,
+                form_url="",
+                source_page=url,
+                description=description,
+                country_hint="IN",
+                board="feed",
+                retrieved_at_utc=stamp_utc,
+                retrieved_at_local=stamp_local,
+            ))
+    return jobs
+
+
+# --------------------------------------------------------------------------- #
+# Tier 2: India-specific job boards
+# --------------------------------------------------------------------------- #
+INSTAHYRE_API_URL = "https://www.instahyre.com/api/v1/job_search/"
+INSTAHYRE_PAGE_SIZE = 35
+# Instahyre has no title filter, but `skills=` narrows the national listing to
+# the roles this scraper cares about.  One page is fetched per skill.
+INSTAHYRE_SKILL_TERMS = ("AI", "Machine Learning", "Data Science")
+
+HIRIST_API_URL = "https://gladiator.hirist.tech/job/search"
+HIRIST_PAGE_SIZE = 30
+
+CUTSHORT_LISTING_URL = "https://cutshort.io/jobs/{slug}"
+
+
+def fetch_instahyre(client: Client, board: str = "feed") -> list[Job]:
+    """Read Instahyre's public job-search JSON API.
+
+    Instahyre is an India-only tech hiring platform, so every row is tagged
+    ``IN``.  The listing carries skills but no description or posted date; the
+    API is paginated nationally and capped by ``MAX_INSTAHYRE_JOBS``.
+    """
+    del board
+    cfg = client.cfg
+    stamp = now_utc()
+    stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
+    jobs: list[Job] = []
+    seen_ids: set[str] = set()
+    max_jobs = max(1, cfg.max_instahyre_jobs)
+
+    for skill in INSTAHYRE_SKILL_TERMS:
+        if len(jobs) >= max_jobs:
+            break
+        url = (
+            f"{INSTAHYRE_API_URL}?limit={INSTAHYRE_PAGE_SIZE}&offset=0"
+            f"&skills={quote(skill)}"
+        )
+        try:
+            data = client.get_json(url)
+        except Exception as exc:  # noqa: BLE001
+            print(f"    [instahyre] {skill}: {exc}")
+            continue
+        for item in data.get("objects") or []:
+            if len(jobs) >= max_jobs:
+                break
+            job_id = str(item.get("id") or "")
+            if job_id and job_id in seen_ids:
+                continue
+            if job_id:
+                seen_ids.add(job_id)
+            title = (item.get("title") or item.get("candidate_title") or "").strip()
+            if not title:
+                continue
+            employer = item.get("employer") or {}
+            company = (employer.get("company_name") or "").strip()
+            locations = str(item.get("locations") or "").strip()
+            # Instahyre only lists Indian roles; make that explicit so the
+            # India-only gate never has to guess.
+            location_raw = f"{locations}, India" if locations else "India"
+            keywords = [str(k) for k in item.get("keywords") or [] if k]
+            description = (
+                f"Skills: {', '.join(keywords)}" if keywords else ""
+            )
+            job_url = item.get("public_url") or ""
+            jobs.append(Job(
+                site="instahyre",
+                title=title,
+                company=company,
+                location_raw=location_raw,
+                employment_type="",
+                posted_at_utc="",
+                posted_date="",
+                source_posted_text="",
+                job_id=job_id,
+                job_url=job_url,
+                apply_url=job_url,
+                form_url="",
+                source_page=url,
+                description=description,
+                country_hint="IN",
+                board="feed",
+                retrieved_at_utc=stamp_utc,
+                retrieved_at_local=stamp_local,
+            ))
+    return jobs
+
+
+def fetch_hirist(
+    client: Client, board: str = "feed", cfg: Config | None = None
+) -> list[Job]:
+    """Read Hirist's public job-search JSON API (India's IT job portal).
+
+    One request per title keyword, 30 rows each.  Every row is tagged ``IN``;
+    the adapter keeps the company, city, experience band, skills and salary in
+    the description so the local title/level filters have something to work
+    with.
+    """
+    del board
+    cfg = cfg or client.cfg
+    terms = list(
+        dict.fromkeys(term for term in cfg.titles if term)
+    )[: max(1, cfg.max_hirist_queries)]
+    stamp = now_utc()
+    stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
+    jobs: list[Job] = []
+    seen_ids: set[str] = set()
+
+    for term in terms:
+        url = (
+            f"{HIRIST_API_URL}?query={quote(term)}"
+            f"&page=0&size={HIRIST_PAGE_SIZE}"
+        )
+        try:
+            data = client.get_json(url)
+        except Exception as exc:  # noqa: BLE001
+            print(f"    [hirist] {term}: {exc}")
+            continue
+        for item in data.get("data") or []:
+            job_id = str(item.get("id") or "")
+            if not job_id or job_id in seen_ids:
+                continue
+            seen_ids.add(job_id)
+            title = (
+                item.get("jobdesignation") or item.get("title") or ""
+            ).strip()
+            if not title:
+                continue
+            company_data = item.get("companyData") or {}
+            company = (company_data.get("companyName") or "").strip()
+            if not company:
+                showcase = item.get("showcase") or {}
+                company = (showcase.get("showcaseName") or "").strip()
+
+            names: list[str] = []
+            for location in item.get("locations") or item.get("location") or []:
+                name = (
+                    str(location.get("name") or "").strip()
+                    if isinstance(location, dict)
+                    else str(location).strip()
+                )
+                if name and name not in names:
+                    names.append(name)
+            other = str(item.get("otherLocation") or "").strip()
+            if other and other not in names:
+                names.append(other)
+            location_raw = f"{', '.join(names)}, India" if names else "India"
+
+            tags: list[str] = []
+            for tag in item.get("tags") or []:
+                if isinstance(tag, dict):
+                    name = str(tag.get("name") or "").strip()
+                    if name:
+                        tags.append(name)
+
+            minimum = item.get("min")
+            maximum = item.get("max")
+            experience = ""
+            if minimum not in (None, "") or maximum not in (None, ""):
+                experience = (
+                    f"Experience: {minimum if minimum not in (None, '') else '?'}"
+                    f"-{maximum if maximum not in (None, '') else '?'} years"
+                )
+            salary = ""
+            if not item.get("hideSal"):
+                min_sal, max_sal = item.get("minSal"), item.get("maxSal")
+                if min_sal or max_sal:
+                    salary = f"Salary: {min_sal or '?'}-{max_sal or '?'} LPA"
+            description = "\n".join(
+                part for part in (
+                    experience,
+                    f"Skills: {', '.join(tags)}" if tags else "",
+                    salary,
+                ) if part
+            )
+            posted = epoch_to_utc(
+                item.get("createdTimeMs") or item.get("createdTime")
+            )
+            job_url = item.get("jobDetailUrl") or ""
+            jobs.append(Job(
+                site="hirist",
+                title=title,
+                company=company,
+                location_raw=location_raw,
+                employment_type="Remote" if item.get("workFromHome") else "",
+                posted_at_utc=iso_utc(posted),
+                posted_date=posted.date().isoformat() if posted else "",
+                source_posted_text=str(
+                    item.get("createdTimeMs") or item.get("createdTime") or ""
+                ),
+                job_id=job_id,
+                job_url=job_url,
+                apply_url=job_url,
+                form_url="",
+                source_page=url,
+                description=description,
+                country_hint="IN",
+                board="feed",
+                retrieved_at_utc=stamp_utc,
+                retrieved_at_local=stamp_local,
+            ))
+    return jobs
+
+
+# Category slugs verified against cutshort.io/sitemap_listings.xml.  Cutshort
+# server-renders each category page (Next.js __NEXT_DATA__), so no browser is
+# needed.  Rules are ordered: a title can match several and the first
+# MAX_CUTSHORT_PAGES unique slugs are fetched.
+CUTSHORT_SLUG_RULES: list[tuple[tuple[str, ...], str]] = [
+    (
+        ("artificial intelligence", "generative ai", "genai", "llm", "prompt", "ai"),
+        "artificial-intelligence-ai-jobs",
+    ),
+    (("machine learning", "mlops", "llmops", "ml"), "machine-learning-ml-jobs"),
+    (("deep learning",), "deep-learning-jobs"),
+    (("natural language", "nlp"), "natural-language-processing-nlp-jobs"),
+    (("computer vision",), "computer-vision-jobs"),
+    (
+        ("data scientist", "data science", "applied scientist",
+         "research scientist", "decision scientist"),
+        "datascience-jobs",
+    ),
+    (("data engineer", "analytics engineer"), "data-engineering-jobs"),
+    (
+        ("data analyst", "data analytics", "analytics", "business intelligence",
+         "business analyst", "research analyst", "vc analyst",
+         "venture capital"),
+        "data-analytics-jobs",
+    ),
+    (("python",), "python-jobs"),
+    (("backend", "forward deployed"), "backend-developer-jobs"),
+    (("full stack", "fullstack"), "fullstack-developer-jobs"),
+    (
+        ("software", "solutions architect", "research engineer"),
+        "software-development-jobs",
+    ),
+]
+
+CUTSHORT_DEFAULT_SLUGS = (
+    "artificial-intelligence-ai-jobs",
+    "machine-learning-ml-jobs",
+    "datascience-jobs",
+    "data-analytics-jobs",
+    "deep-learning-jobs",
+)
+
+
+def _title_has(title: str, keyword: str) -> bool:
+    """Whole-word/phrase match so "AI" does not fire on "Data Engineer"."""
+    return re.search(
+        rf"(?<![a-z0-9]){re.escape(keyword)}(?![a-z0-9])", title.lower()
+    ) is not None
+
+
+def cutshort_slugs(titles: list[str], limit: int) -> list[str]:
+    """Pick the Cutshort category pages that cover the configured titles."""
+    limit = max(1, limit)
+    chosen: list[str] = []
+    for title in titles:
+        for keywords, slug in CUTSHORT_SLUG_RULES:
+            if slug in chosen:
+                continue
+            if any(_title_has(title, keyword) for keyword in keywords):
+                chosen.append(slug)
+                if len(chosen) >= limit:
+                    return chosen
+    if not chosen:
+        chosen = list(CUTSHORT_DEFAULT_SLUGS)
+    return chosen[:limit]
+
+
+def _cutshort_next_data(body: str) -> dict[str, Any]:
+    match = re.search(
+        r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', body, re.DOTALL
+    )
+    if not match:
+        return {}
+    try:
+        data = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _mongo_object_id_to_datetime(value: str) -> datetime | None:
+    """Cutshort ids are Mongo ObjectIds; the first 4 bytes are a timestamp."""
+    try:
+        return epoch_to_utc(int((value or "")[:8], 16))
+    except (TypeError, ValueError):
+        return None
+
+
+def fetch_cutshort(
+    client: Client, board: str = "feed", cfg: Config | None = None
+) -> list[Job]:
+    """Read Cutshort's server-rendered category listing pages.
+
+    Cutshort is an India-only platform.  Each page embeds 50 jobs in its
+    Next.js ``__NEXT_DATA__`` payload, including location, skills, experience,
+    salary and a posted date.  Every row is tagged ``IN``.
+    """
+    del board
+    cfg = cfg or client.cfg
+    slugs = cutshort_slugs(cfg.titles, cfg.max_cutshort_pages)
+    stamp = now_utc()
+    stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
+    jobs: list[Job] = []
+    seen_ids: set[str] = set()
+
+    for slug in slugs:
+        url = CUTSHORT_LISTING_URL.format(slug=slug)
+        try:
+            body = client.get_text(url)
+        except Exception as exc:  # noqa: BLE001
+            print(f"    [cutshort] {slug}: {exc}")
+            continue
+        data = _cutshort_next_data(body)
+        try:
+            page_data = (
+                data["props"]["pageProps"]["dehydratedState"]
+                ["queries"][0]["state"]["data"]["data"]["pageData"]
+            )
+        except (KeyError, IndexError, TypeError):
+            print(f"    [cutshort] {slug}: no embedded job list")
+            continue
+
+        for item in page_data.get("jobs") or []:
+            if not isinstance(item, dict):
+                continue
+            job_id = str(item.get("_id") or "")
+            if not job_id or job_id in seen_ids:
+                continue
+            seen_ids.add(job_id)
+            facts = item.get("jobFactSummary") or {}
+            title = (
+                item.get("headline") or facts.get("roleTitle") or ""
+            ).strip()
+            if not title:
+                continue
+            company_details = item.get("companyDetails") or {}
+            company = (company_details.get("name") or "").strip()
+
+            locations = [
+                str(location) for location in item.get("locations") or []
+                if location
+            ]
+            if not locations:
+                fact_location = str(facts.get("locations") or "").strip()
+                if fact_location:
+                    locations = [fact_location]
+            location_raw = (
+                f"{', '.join(locations)}, India" if locations else "India"
+            )
+
+            employment_parts = [
+                str(role).replace("_", " ")
+                for role in item.get("roleTypes") or [] if role
+            ]
+            remote = str(item.get("remoteType") or "")
+            if remote == "remote_only":
+                employment_parts.append("Remote")
+            elif remote == "remote_not_okay":
+                employment_parts.append("On-site")
+            elif remote:
+                employment_parts.append(remote.replace("_", " ").title())
+            employment = ", ".join(dict.fromkeys(employment_parts))
+
+            skills = [
+                str(skill) for skill in item.get("allSkills") or [] if skill
+            ]
+            experience = str(facts.get("experience") or "").strip()
+            salary = (
+                item.get("salaryRangeText") or facts.get("salary") or ""
+            ).strip()
+            description = "\n".join(
+                part for part in (
+                    html_to_text(item.get("sanitizedComment") or ""),
+                    f"Experience: {experience}" if experience else "",
+                    f"Salary: {salary}" if salary else "",
+                    f"Skills: {', '.join(skills)}" if skills else "",
+                ) if part
+            )
+
+            posted_text = str(facts.get("postedDate") or "")
+            posted = parse_date_any(posted_text) or _mongo_object_id_to_datetime(
+                job_id
+            )
+            job_url = item.get("publicUrl") or ""
+            jobs.append(Job(
+                site="cutshort",
+                title=title,
+                company=company,
+                location_raw=location_raw,
+                employment_type=employment,
+                posted_at_utc=iso_utc(posted),
+                posted_date=posted.date().isoformat() if posted else "",
+                source_posted_text=(
+                    facts.get("postedDateLabel") or posted_text
+                ),
+                job_id=job_id,
+                job_url=job_url,
+                apply_url=job_url,
+                form_url="",
+                source_page=url,
+                description=description,
+                country_hint="IN",
+                board="feed",
+                retrieved_at_utc=stamp_utc,
+                retrieved_at_local=stamp_local,
+            ))
     return jobs
 
 
@@ -1884,8 +3637,10 @@ def fetch_google_careers(
             seen.add(job_id)
             title = record[1] or ""
             apply_url = record[2] or ""
-            description = html_to_text((record[3] or [None, ""])[1] if isinstance(record[3], list) else "")
-            requirements = html_to_text((record[4] or [None, ""])[1] if isinstance(record[4], list) else "")
+            raw_description = (record[3] or [None, ""])[1] if isinstance(record[3], list) else ""
+            raw_requirements = (record[4] or [None, ""])[1] if isinstance(record[4], list) else ""
+            description = html_to_text(raw_description)
+            requirements = html_to_text(raw_requirements)
             company = record[7] or "Google"
             location_block = record[9] or []
             location_raw = ""
@@ -1918,10 +3673,14 @@ def fetch_google_careers(
                 job_id=job_id,
                 job_url=job_url,
                 apply_url=apply_url or job_url,
+                form_url=extract_google_form_url(
+                    str(raw_description) + " " + str(raw_requirements)
+                ),
                 source_page=url,
                 description=(description + "\n" + requirements).strip(),
                 country_hint=country_hint,
                 city_hint=city_hint,
+                board="google",
                 retrieved_at_utc=stamp_utc,
                 retrieved_at_local=stamp_local,
             ))
@@ -2011,12 +3770,76 @@ def is_google_jobs_panel_url(url: str) -> bool:
     )
 
 
+# Google Forms are Google-hosted like the jobs panel, but unlike a panel URL
+# they *are* an application form, so they must survive the Google filter.
+GOOGLE_FORM_RE = re.compile(
+    r"https?://(?:"
+    r"forms\.gle/[^\s\"'<>]+"
+    r"|(?:docs|forms)\.google\.com/forms/[^\s\"'<>]+"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_google_form_url(url: str) -> bool:
+    """True for a Google Form (forms.gle or docs.google.com/forms/...)."""
+    try:
+        parsed = urlparse((url or "").strip())
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.netloc or "").lower().split(":")[0]
+    if host in ("forms.gle", "www.forms.gle"):
+        return True
+    if host in ("forms.google.com", "www.forms.google.com"):
+        return True
+    return is_google_host(host) and (parsed.path or "").lower().startswith("/forms")
+
+
+def extract_google_form_url(text: str | None) -> str:
+    """First Google Form URL found in text or HTML, or an empty string.
+
+    Job descriptions are the usual place: many Indian employers publish the
+    role on a board but collect applications through a Google Form linked in
+    the body.  The scan runs over the raw HTML too, so an anchor whose URL is
+    hidden behind link text is still found before html_to_text drops it.
+    """
+    if not text:
+        return ""
+    decoded = html_lib.unescape(text)
+    for match in GOOGLE_FORM_RE.findall(decoded):
+        url = match.rstrip(".,;:!?'\"<>]}).")
+        url = url.replace("&amp;", "&")
+        if is_google_form_url(url):
+            return url
+    return ""
+
+
+def detect_form_url(job: Job) -> None:
+    """Fill ``job.form_url`` from the row's text and prefer it when no apply link exists.
+
+    Runs before the description is truncated, so a form link anywhere in the
+    posting is still found.  When a board exposes no apply link at all, the
+    form becomes the apply link instead of the row being written blank.
+    """
+    if not job.form_url:
+        job.form_url = (
+            extract_google_form_url(job.description)
+            or extract_google_form_url(job.source_posted_text)
+            or extract_google_form_url(job.apply_url)
+        )
+    if not (job.apply_url or "").strip() and job.form_url:
+        job.apply_url = job.form_url
+
+
 def pick_apply_url(apply_links: Any, fallback: str = "") -> str:
-    """First usable employer link, else the first usable aggregator link.
+    """First usable employer link, a Google Form, else an aggregator link.
 
     Google panel URLs (``/search?ibp=htl;jobs``, ``/goto``) are navigation
-    only and are never returned.  When nothing usable is left the result is
-    blank - an honest "no link" beats a Google search page the user cannot
+    only and are never returned.  A Google Form is a real application form, so
+    it outranks a reposting aggregator.  When nothing usable is left the result
+    is blank - an honest "no link" beats a Google search page the user cannot
     apply from.
     """
     candidates: list[str] = []
@@ -2026,13 +3849,22 @@ def pick_apply_url(apply_links: Any, fallback: str = "") -> str:
         link = (entry.get("link") or "").strip()
         if not link.startswith(("http://", "https://")):
             continue
-        if is_google_url(link):
+        if is_google_url(link) and not is_google_form_url(link):
             continue
         candidates.append(link)
-    for link in candidates:
-        if not any(host in link.lower() for host in APPLY_URL_AGGREGATORS):
-            return link
-    return candidates[0] if candidates else ""
+    employer = [
+        link
+        for link in candidates
+        if not is_google_form_url(link)
+        and not any(host in link.lower() for host in APPLY_URL_AGGREGATORS)
+    ]
+    forms = [link for link in candidates if is_google_form_url(link)]
+    aggregator = [link for link in candidates if link not in employer and link not in forms]
+    for link in employer:
+        return link
+    if forms:
+        return forms[0]
+    return aggregator[0] if aggregator else ""
 
 
 def google_jobs_result_to_job(
@@ -2067,6 +3899,19 @@ def google_jobs_result_to_job(
             f"{title}|{company}|{location_raw}".encode("utf-8")
         ).hexdigest()[:16]
 
+    form_url = next(
+        (
+            (entry.get("link") or "").strip()
+            for entry in item.get("apply_links") or []
+            if isinstance(entry, dict)
+            and is_google_form_url((entry.get("link") or "").strip())
+        ),
+        "",
+    ) or extract_google_form_url(description)
+    apply_url = pick_apply_url(item.get("apply_links"), link)
+    if not apply_url and form_url:
+        apply_url = form_url
+
     return Job(
         site="google_jobs",
         title=title,
@@ -2078,10 +3923,12 @@ def google_jobs_result_to_job(
         source_posted_text=posted_text,
         job_id=job_id,
         job_url=link,
-        apply_url=pick_apply_url(item.get("apply_links"), link),
+        apply_url=apply_url,
+        form_url=form_url,
         source_page=source_page,
         description=description,
         country_hint=google_jobs_country_hint(location_raw, via),
+        board="panel",
         retrieved_at_utc=iso_utc(retrieved),
         retrieved_at_local=iso_local(retrieved),
     )
@@ -2372,17 +4219,17 @@ def fetch_google_jobs_browser(
             )
             return []
         python, script = paths
-        fresh, _ = run_google_jobs_helper(
-            python, script, cfg, todo, on_query, notify
-        )
-        fresh_stamp = now_utc()
-        for query, items in fresh.items():
-            items_by_query[query] = items
-            retrieved_by_query[query] = fresh_stamp
-            # Cache every query that finished, even when a later query hit a
-            # wall or the helper timed out - otherwise a warm run repeats them.
-            write_google_jobs_cache(cfg, query, items)
-
+        BATCH = 8
+        for i in range(0, len(todo), BATCH):
+            batch = todo[i:i + BATCH]
+            fresh, err = run_google_jobs_helper(python, script, cfg, batch, on_query, notify)
+            fresh_stamp = now_utc()
+            for query, items in fresh.items():
+                items_by_query[query] = items
+                retrieved_by_query[query] = fresh_stamp
+                write_google_jobs_cache(cfg, query, items)
+            if err and not fresh:
+                break 
     jobs: list[Job] = []
     seen: set[str] = set()
     for query in queries:
@@ -2448,6 +4295,7 @@ def enrich_and_filter(jobs: list[Job], cfg: Config) -> tuple[list[Job], dict[str
         "no_title_match": 0,
         "no_location_match": 0,
         "us_location": 0,
+        "non_india": 0,
         "too_senior": 0,
         "too_old": 0,
         "kept": 0,
@@ -2476,6 +4324,18 @@ def enrich_and_filter(jobs: list[Job], cfg: Config) -> tuple[list[Job], dict[str
         ):
             stats["us_location"] += 1
             continue
+        # Strict India-only gate.  Canada, the US and global remote roles are
+        # dropped here even when the location keyword list would accept them.
+        india_proven = is_india_location(
+            country,
+            city,
+            raw_location,
+            getattr(job, "country_hint", "") or "",
+            getattr(job, "city_hint", "") or "",
+        )
+        if cfg.india_only and not india_proven:
+            stats["non_india"] += 1
+            continue
         # With a search matrix each title only accepts the locations that were
         # enabled for it; otherwise every title accepts every location.
         if cfg.matrix is not None:
@@ -2485,7 +4345,9 @@ def enrich_and_filter(jobs: list[Job], cfg: Config) -> tuple[list[Job], dict[str
         location_hit = next(
             (loc for loc in allowed_locations if matches_keyword(job.location_raw, loc)), ""
         )
-        if not location_hit and country.lower() == "india" and any(
+        # An Indian city ("Bengaluru, Karnataka") proves the country even when
+        # the raw string never says "India", so treat it as an India match.
+        if not location_hit and (country.lower() == "india" or india_proven) and any(
             matches_keyword(loc, "india") for loc in allowed_locations
         ):
             location_hit = "India"
@@ -2526,6 +4388,7 @@ def enrich_and_filter(jobs: list[Job], cfg: Config) -> tuple[list[Job], dict[str
             if not fresh_chip:
                 stats["too_old"] += 1
                 continue
+        detect_form_url(job)
         job.description = (job.description or "")[: cfg.description_limit]
         kept.append(job)
     stats["kept"] = len(kept)
@@ -2539,6 +4402,8 @@ def dedupe(jobs: list[Job]) -> list[Job]:
         apply_url = (job.apply_url or "").strip()
         if apply_url:
             key: Any = apply_url.lower()
+        elif (job.form_url or "").strip():
+            key = job.form_url.strip().lower()
         else:
             key = (job.site, job.job_id or job.title)
         if key in seen:
@@ -2592,6 +4457,7 @@ def build_india_remote_dump(
                     continue
             job.country = country
             job.city = city
+            detect_form_url(job)
             job.level = detect_level(job.title, job.description)
             # Non-technical roles and freelance gigs stay out, same as the main
             # list.
@@ -2614,6 +4480,7 @@ def build_india_remote_dump(
     for job in candidates:
         key = (
             (job.apply_url or "").strip().lower()
+            or (job.form_url or "").strip().lower()
             or (job.job_url or "").strip().lower()
             or job.title
         )
@@ -2628,13 +4495,14 @@ def build_india_remote_dump(
 # --------------------------------------------------------------------------- #
 # Writers
 # --------------------------------------------------------------------------- #
-def write_csv(path: Path, jobs: list[Job]) -> None:
+def write_csv(path: Path, jobs: list[Job]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=CSV_COLUMNS, extrasaction="ignore")
         writer.writeheader()
         for job in jobs:
             writer.writerow(job.as_row())
+    return path
 
 
 APPLY_LIST_COLUMNS = [
@@ -2644,11 +4512,16 @@ APPLY_LIST_COLUMNS = [
     "LEVEL",
     "CITY",
     "APPLY URL",
+    "GOOGLE FORM",
 ]
 
 def write_apply_list(path: Path, jobs: list[Job]) -> Path:
     """Write a compact, apply-first list of every job with an apply link."""
-    rows = [job for job in jobs if (job.apply_url or "").strip()]
+    rows = [
+        job
+        for job in jobs
+        if (job.apply_url or "").strip() or (job.form_url or "").strip()
+    ]
     rows.sort(key=lambda job: job.posted_date or "", reverse=True)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8-sig", newline="") as handle:
@@ -2662,6 +4535,7 @@ def write_apply_list(path: Path, jobs: list[Job]) -> Path:
                 job.level,
                 job.city,
                 job.apply_url,
+                job.form_url,
             ])
     return path
 
@@ -2739,10 +4613,19 @@ def validate_jobs(jobs: list[Job], cfg: Config, scraped: int = 0) -> ValidationR
         f"{len(with_apply)}/{len(jobs)} rows carry an apply URL",
     )
 
+    form_rows = [job for job in jobs if (job.form_url or "").strip()]
+    report.add(
+        "Google Form links",
+        True,
+        f"{len(form_rows)}/{len(jobs)} row(s) carry a Google Form application link",
+    )
+
     google_apply_rows = [
         job
         for job in jobs
-        if job.site == "google_jobs" and is_google_url(job.apply_url or "")
+        if job.site == "google_jobs"
+        and is_google_url(job.apply_url or "")
+        and not is_google_form_url(job.apply_url or "")
     ]
     report.add(
         "Google Jobs apply links",
@@ -2842,8 +4725,40 @@ def probe_url_for(site: str, board: str) -> str:
         host, _, site_name = board.partition("/")
         tenant = host.split(".")[0]
         return f"https://{host}/wday/cxs/{tenant}/{site_name}/jobs"
+    if site == "smartrecruiters":
+        return f"https://api.smartrecruiters.com/v1/companies/{quote(board)}/postings?limit=100"
+    if site == "workable":
+        return f"https://apply.workable.com/api/v1/widget/accounts/{quote(board)}?details=true"
+    if site == "recruitee":
+        return f"https://{board}.recruitee.com/api/offers/"
+    if site == "teamtailor":
+        return f"https://{board}.teamtailor.com/jobs.json"
+    if site == "personio":
+        return f"https://{board}.jobs.personio.de/xml"
+    if site == "breezy":
+        return f"https://{board}.breezy.hr/json"
+    if site == "remotive":
+        return REMOTIVE_API_URL
+    if site == "remoteok":
+        return REMOTEOK_API_URL
+    if site == "arbeitnow":
+        return ARBEITNOW_API_URL
+    if site == "weworkremotely":
+        return WEWORKREMOTELY_RSS_URL
+    if site == "himalayas":
+        return HIMALAYAS_RSS_URL
+    if site == "internshala":
+        return INTERNSHALA_BASE + "/jobs/"
+    if site == "instahyre":
+        return INSTAHYRE_API_URL
+    if site == "hirist":
+        return HIRIST_API_URL
+    if site == "cutshort":
+        return CUTSHORT_LISTING_URL.format(slug="artificial-intelligence-ai-jobs")
     if site == "google":
         return "https://www.google.com/about/careers/applications/jobs/results/"
+    if site == "jobfound":
+        return JOBFOUND_FEED_URL
     return ""
 
 
@@ -2941,6 +4856,7 @@ def write_workbook(
     all_jobs: list[Job],
     run_info: list[tuple[str, str]],
     summary: list[tuple[str, ...]],
+    new_jobs: list[Job] | None = None,
 ) -> Path:
     workbook = Workbook()
 
@@ -2991,6 +4907,18 @@ def write_workbook(
         all_sheet.auto_filter.ref = (
             f"A1:{get_column_letter(len(CSV_COLUMNS))}{all_sheet.max_row}"
         )
+
+    if new_jobs is not None:
+        new_sheet = workbook.create_sheet("New This Run")
+        style_sheet(new_sheet, CSV_COLUMNS)
+        for job in new_jobs:
+            row = job.as_row()
+            new_sheet.append([row[column] for column in CSV_COLUMNS])
+        add_hyperlinks(new_sheet, CSV_COLUMNS)
+        if new_sheet.max_row > 1:
+            new_sheet.auto_filter.ref = (
+                f"A1:{get_column_letter(len(CSV_COLUMNS))}{new_sheet.max_row}"
+            )
 
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -3208,9 +5136,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--locations", help="Comma separated location keywords")
     parser.add_argument(
         "--sites",
-        help="Comma separated sites: greenhouse,lever,ashby,workday,google,google_jobs",
+        help="Comma separated sites: greenhouse,lever,ashby,workday,"
+        "smartrecruiters,workable,recruitee,teamtailor,personio,breezy,"
+        "jobfound,remotive,remoteok,arbeitnow,weworkremotely,himalayas,"
+        "internshala,instahyre,hirist,cutshort,google,google_jobs",
     )
     parser.add_argument("--no-discovery", action="store_true", help="Do not run any web search")
+    parser.add_argument(
+        "--no-india-only",
+        action="store_true",
+        help="Keep non-India remote rows (default is India-only output)",
+    )
     parser.add_argument(
         "--refresh-search",
         action="store_true",
@@ -3246,6 +5182,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-raw-cache",
         action="store_true",
         help="Re-fetch every board instead of replaying the cached responses",
+    )
+    parser.add_argument(
+        "--no-state-db",
+        action="store_true",
+        help="Do not diff against previous runs (no NEW flag, no new_jobs CSV)",
     )
     parser.add_argument(
         "--no-robots-check",
@@ -3346,9 +5287,7 @@ def main(argv: list[str] | None = None) -> int:
     # 1. Board discovery -----------------------------------------------------
     discovered: dict[str, list[str]] = {site: [] for site in cfg.sites}
     notes: list[str] = []
-    board_sites = any(
-        site in cfg.sites for site in ("greenhouse", "lever", "ashby", "workday")
-    )
+    board_sites = any(site in cfg.sites for site in BOARD_SITES)
     if cfg.search_provider != "none" and board_sites:
         console.rule("[1/4] Discovering boards via search")
         discovered, notes = discover_boards(client, cfg, budget, cache)
@@ -3389,7 +5328,9 @@ def main(argv: list[str] | None = None) -> int:
     # If a board has been scanned in the past 3 runs, skip it for at least the
     # next 2 runs (cool-down). We look back through run history.
     def _should_skip_board(site: str, board: str, hist: RunHistory) -> bool:
-        if site in ("google", "google_jobs"):
+        if site in ("google", "google_jobs") or site in FEED_SOURCES:
+            # Query/feed sources have no board identity to cool down, and their
+            # content is fresh every run.
             return False
         # Look at most recent runs first
         runs = list(reversed(hist.entries))
@@ -3434,6 +5375,22 @@ def main(argv: list[str] | None = None) -> int:
         "lever": lambda board: fetch_lever(client, board),
         "ashby": lambda board: fetch_ashby(client, board),
         "workday": lambda board: fetch_workday(client, board, cfg),
+        "smartrecruiters": lambda board: fetch_smartrecruiters(client, board, cfg),
+        "workable": lambda board: fetch_workable(client, board),
+        "recruitee": lambda board: fetch_recruitee(client, board),
+        "teamtailor": lambda board: fetch_teamtailor(client, board),
+        "personio": lambda board: fetch_personio(client, board),
+        "breezy": lambda board: fetch_breezy(client, board),
+        "jobfound": lambda board: fetch_jobfound(client, board),
+        "remotive": lambda board: fetch_remotive(client, board),
+        "remoteok": lambda board: fetch_remoteok(client, board),
+        "arbeitnow": lambda board: fetch_arbeitnow(client, board),
+        "weworkremotely": lambda board: fetch_weworkremotely(client, board),
+        "himalayas": lambda board: fetch_himalayas(client, board),
+        "internshala": lambda board: fetch_internshala(client, board, cfg),
+        "instahyre": lambda board: fetch_instahyre(client, board),
+        "hirist": lambda board: fetch_hirist(client, board, cfg),
+        "cutshort": lambda board: fetch_cutshort(client, board, cfg),
     }
     total_units = sum(
         len(scrape_lists.get(site, []))
@@ -3485,6 +5442,10 @@ def main(argv: list[str] | None = None) -> int:
         collected_by_site: dict[str, list[Job]] = {
             site: [] for site in cfg.sites if site not in ("google", "google_jobs")
         }
+        # Jobs returned per (site, board).  Only boards that actually yielded a
+        # row are allowed to close missing jobs in the state store, so a
+        # transient failure never looks like "every job was removed".
+        board_yield: dict[tuple[str, str], int] = {}
         if board_tasks:
             with ThreadPoolExecutor(
                 max_workers=max(1, min(cfg.workers, len(board_tasks)))
@@ -3495,12 +5456,15 @@ def main(argv: list[str] | None = None) -> int:
                 }
                 for future in as_completed(future_to_board):
                     site, board = future_to_board[future]
+                    jobs: list[Job] = []
                     try:
-                        collected_by_site[site].extend(future.result())
+                        jobs = future.result()
+                        collected_by_site[site].extend(jobs)
                     except Exception as exc:  # noqa: BLE001
                         progress.console.print(
                             f"    [red]{site}[/red] {board}: {exc}", markup=True
                         )
+                    board_yield[(site, board)] = len(jobs)
                     progress.console.print(f"    [dim]{site:11}[/dim] {board}")
                     board_count += 1
                     estimator.advance()
@@ -3563,7 +5527,49 @@ def main(argv: list[str] | None = None) -> int:
         all_jobs.extend(jobs)
         summary.append((site, len(jobs), csv_path.name))
     all_jobs = dedupe(all_jobs)
-    apply_list_path = write_apply_list(cfg.out_dir / "apply_list.csv", all_jobs)
+
+    # --- Tier 3.1: persistent seen-jobs state + delta ---------------------- #
+    # Harvest employer ATS links out of the rows we just scraped, so the next
+    # run can scrape those boards directly (free coverage, no search credits).
+    harvested = harvest_boards_from_jobs(all_jobs, cfg, client.store)
+    for site, boards_found in harvested.items():
+        bucket = boards.setdefault(site, [])
+        for board in boards_found:
+            if board not in bucket:
+                bucket.append(board)
+    if harvested and cfg.persist_boards:
+        save_boards_file(cfg.boards_file, boards)
+
+    sync_result = JobSyncResult()
+    new_jobs: list[Job] = []
+    state_db_enabled = client.store is not None
+    if state_db_enabled:
+        scope = [
+            (site, board)
+            for (site, board), count in board_yield.items()
+            if count > 0
+        ]
+        entries = [job.state_entry() for job in all_jobs]
+        try:
+            sync_result = client.store.sync_jobs(
+                entries, scope, seen_at=iso_utc(started)
+            )
+        except Exception as exc:  # noqa: BLE001 - never lose the scrape over state
+            print(f"    ! state store update failed: {exc}")
+        new_fingerprints = set(sync_result.new)
+        for job in all_jobs:
+            job.is_new = job.fingerprint in new_fingerprints
+        new_jobs = [job for job in all_jobs if job.is_new]
+
+    # Stamp the apply list so each run keeps its own copy instead of overwriting.
+    apply_list_name = f"apply_list-{started.strftime('%Y%m%d-%H%M%S')}.csv"
+    apply_list_path = write_apply_list(cfg.out_dir / apply_list_name, all_jobs)
+    new_jobs_path: Path | None = None
+    if state_db_enabled:
+        new_jobs_path = write_csv(
+            cfg.out_dir / f"new_jobs-{started.strftime('%Y%m%d-%H%M%S')}.csv",
+            new_jobs,
+        )
     wide_path = write_wide_dump(cfg.out_dir / "india_remote_all.csv", wide_rows)
     total_scraped = sum(stats["scraped"] for stats in stats_by_site.values())
     validation = validate_jobs(all_jobs, cfg, scraped=total_scraped)
@@ -3604,6 +5610,7 @@ def main(argv: list[str] | None = None) -> int:
         ("Title keywords", ", ".join(cfg.titles)),
         ("Location keywords", ", ".join(cfg.locations)),
         ("Require location match", str(cfg.require_location_match)),
+        ("India only", str(cfg.india_only)),
         ("Search provider", cfg.search_provider),
         ("SerpAPI key present", str(bool(cfg.serpapi_key))),
         ("SerpAPI searches this run", str(budget.spent_this_run)),
@@ -3615,6 +5622,10 @@ def main(argv: list[str] | None = None) -> int:
         ("Search cache file", str(cfg.search_cache_file.resolve())),
         ("Run history file", str(cfg.run_history_file.resolve())),
         ("Apply list", str(apply_list_path.resolve())),
+        (
+            "Google Form links",
+            str(sum(1 for job in all_jobs if (job.form_url or "").strip())),
+        ),
         ("India/remote dump", f"{len(wide_rows)} rows - {wide_path.resolve()}"),
         ("India/remote dump rows", str(len(wide_rows))),
         ("Validation report", str(validation_path.resolve())),
@@ -3631,6 +5642,27 @@ def main(argv: list[str] | None = None) -> int:
         ("Raw cache stores", str(client.raw_cache.stores)),
         ("Raw cache directory", str(cfg.raw_cache_dir.resolve())),
         ("Sites scraped", ", ".join(cfg.sites)),
+        (
+            "State DB",
+            str(cfg.state_db_file.resolve()) if state_db_enabled else "disabled",
+        ),
+        ("New this run", str(len(new_jobs))),
+        ("Jobs seen in state", str(sync_result.seen)),
+        ("Jobs closed", str(len(sync_result.closed))),
+        ("Jobs changed", str(len(sync_result.changed))),
+        ("Jobs reopened", str(len(sync_result.reopened))),
+        (
+            "New jobs CSV",
+            str(new_jobs_path.resolve()) if new_jobs_path else "(disabled)",
+        ),
+        (
+            "Boards harvested",
+            ", ".join(
+                f"{site}: {len(boards_found)}"
+                for site, boards_found in sorted(harvested.items())
+            )
+            or "(none)",
+        ),
     ]
     for host, verdict in robots_findings:
         run_info.append((f"robots.txt - {host}", verdict))
@@ -3641,6 +5673,7 @@ def main(argv: list[str] | None = None) -> int:
             f"no_title_match={stats['no_title_match']}, "
             f"no_location_match={stats['no_location_match']}, "
             f"us_location={stats['us_location']}, "
+            f"non_india={stats['non_india']}, "
             f"too_senior={stats['too_senior']}, "
             f"too_old={stats['too_old']}"
         )))
@@ -3648,7 +5681,14 @@ def main(argv: list[str] | None = None) -> int:
         run_info.append((f"Boards - {site}", ", ".join(scrape_lists.get(site, [])) or "(none)"))
 
     workbook_path = cfg.out_dir / "jobs.xlsx"
-    written = write_workbook(workbook_path, per_site, all_jobs, run_info, summary)
+    written = write_workbook(
+        workbook_path,
+        per_site,
+        all_jobs,
+        run_info,
+        summary,
+        new_jobs=new_jobs if state_db_enabled else None,
+    )
 
     history.record({
         "started_at": iso_utc(started),
@@ -3657,6 +5697,11 @@ def main(argv: list[str] | None = None) -> int:
         "board_count": board_count,
         "jobs_scraped": sum(stats["scraped"] for stats in stats_by_site.values()),
         "jobs_kept": len(all_jobs),
+        "jobs_new": len(new_jobs),
+        "jobs_closed": len(sync_result.closed),
+        "boards_harvested": {
+            site: list(boards_found) for site, boards_found in harvested.items()
+        },
         "sites": list(cfg.sites),
         "boards_scanned": {
             site: list(scrape_lists.get(site, []))
@@ -3674,6 +5719,7 @@ def main(argv: list[str] | None = None) -> int:
     table.add_column("No title match", justify="right")
     table.add_column("No location match", justify="right")
     table.add_column("US roles", justify="right")
+    table.add_column("Non-India", justify="right")
     table.add_column("Too senior", justify="right")
     table.add_column("Too old", justify="right")
     table.add_column("CSV file", min_width=22)
@@ -3686,11 +5732,12 @@ def main(argv: list[str] | None = None) -> int:
             str(stats["no_title_match"]),
             str(stats["no_location_match"]),
             str(stats["us_location"]),
+            str(stats["non_india"]),
             str(stats["too_senior"]),
             str(stats["too_old"]),
             f"{site}.csv",
         )
-    table.add_row("[bold]TOTAL[/bold]", "", f"[bold]{len(all_jobs)}[/bold]", "", "", "", "", "",
+    table.add_row("[bold]TOTAL[/bold]", "", f"[bold]{len(all_jobs)}[/bold]", "", "", "", "", "", "",
                   f"{written.name}")
     console.print(table)
     timing = (
@@ -3706,6 +5753,25 @@ def main(argv: list[str] | None = None) -> int:
         )
     console.print(timing)
     console.print(f"    Excel: {written}  (Run Info, Summary, {len(per_site)} site sheets, All Jobs)")
+    if state_db_enabled and new_jobs_path is not None:
+        console.print(
+            f"    New this run: {len(new_jobs)} job(s)  ->  {new_jobs_path}"
+        )
+        console.print(
+            f"    State: {sync_result.seen} seen, {len(sync_result.new)} new, "
+            f"{len(sync_result.changed)} changed, {len(sync_result.closed)} closed, "
+            f"{len(sync_result.reopened)} reopened  ({cfg.state_db_file})"
+        )
+    else:
+        console.print("    New this run: (state store disabled)")
+    if harvested:
+        console.print(
+            "    Boards harvested: "
+            + ", ".join(
+                f"{site} +{len(boards_found)}"
+                for site, boards_found in sorted(harvested.items())
+            )
+        )
     console.print(f"    Apply list: {apply_list_path}")
     console.print(
         f"    India/remote dump (boards {cfg.max_age_days}d / google_jobs "

@@ -166,6 +166,22 @@ def is_google_host(host):
     return bool(re.fullmatch(r"(?:www\.)?google\.[a-z]{2,3}(?:\.[a-z]{2})?", host))
 
 
+def is_google_form_url(link):
+    """True for a Google Form - Google-hosted, but still a real apply form."""
+    if not link:
+        return False
+    try:
+        parsed = urlparse(link)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = parsed.netloc.lower().split(":")[0]
+    if host in ("forms.gle", "www.forms.gle", "forms.google.com", "www.forms.google.com"):
+        return True
+    return is_google_host(host) and (parsed.path or "").lower().startswith("/forms")
+
+
 def is_usable_apply_link(link):
     """A real employer/aggregator URL - never a Google panel or redirect."""
     if not link:
@@ -177,7 +193,9 @@ def is_usable_apply_link(link):
     if parsed.scheme not in ("http", "https"):
         return False
     host = parsed.netloc.lower().split(":")[0]
-    return bool(host) and not is_google_host(host)
+    if not host:
+        return False
+    return not is_google_host(host) or is_google_form_url(link)
 
 
 def browser_cookie_dict(ctx):
@@ -256,11 +274,13 @@ def http_resolve_link(link, cookies=None, timeout=15.0):
         )
         if refresh:
             next_url = urljoin(current, refresh.group(1).replace("&amp;", "&"))
+            # A meta refresh can land on a Google Form, which is a real apply
+            # target even though it is Google-hosted.
+            if is_usable_apply_link(next_url):
+                return next_url
             if is_google_host(urlparse(next_url).netloc):
                 current = next_url
                 continue
-            if is_usable_apply_link(next_url):
-                return next_url
         meta = re.search(
             r'<meta[^>]+http-equiv=["\']?refresh["\']?[^>]+content=["\'][^"\']*url=([^"\'>\s]+)',
             body,
