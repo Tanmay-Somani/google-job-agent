@@ -304,9 +304,9 @@ A `.env` containing just the key on a single line (no `SERPAPI_KEY=`) also works
 | `BOARDS_FILE` | `data/boards.csv` | Board cache location. |
 | `OUT_DIR` | `out/results` | Output directory. |
 | `RUN_HISTORY_FILE` | `data/run_history.json` | Previous run timings used by the ETA. |
-| `REQUEST_DELAY` | `1.0` | Seconds between HTTP requests (global across workers). |
+| `REQUEST_DELAY` | `1.0` | Seconds between HTTP requests to the same host. Each host has its own clock, so workers on different boards never queue behind each other. |
 | `HTTP_TIMEOUT` | `40` | Per-request timeout in seconds. |
-| `SCRAPE_WORKERS` | `8` | Boards/requests fetched concurrently. |
+| `SCRAPE_WORKERS` | `16` | Boards/requests fetched concurrently. |
 | `PROXY_URL` | - | Optional HTTP/SOCKS proxy. |
 | `USER_AGENT` | Chrome UA | Override the user agent. |
 | `INCLUDE_GOOGLE` | `1` | Set to `0` to skip Google Careers. |
@@ -319,6 +319,8 @@ A `.env` containing just the key on a single line (no `SERPAPI_KEY=`) also works
 | `GOOGLE_JOBS_PYTHON` | - | Python with Camoufox. Empty = `vendor/google-scraper/.venv312`. |
 | `GOOGLE_JOBS_LOCATION` | `India` | Location term appended to every jobs query. |
 | `GOOGLE_JOBS_QUERIES` | matrix titles | Comma separated override for the jobs-panel queries. |
+| `MAX_GOOGLE_JOBS_QUERIES` | `20` | Cap on jobs-panel queries per run (the matrix is ordered broadest first). `0` disables the cap. |
+| `MAX_GOOGLE_CAREERS_QUERIES` | `20` | Cap on Google Careers queries per run. `0` disables the cap. |
 | `GOOGLE_JOBS_CACHE` | `1` | Replay rendered results instead of opening a browser again. |
 | `GOOGLE_JOBS_CACHE_HOURS` | `12` | How long a rendered query result stays valid. |
 | `REQUIRE_LOCATION_MATCH` | `1` | Set to `0` to keep jobs with no location match. |
@@ -617,10 +619,12 @@ the column in Excel to isolate entry-level roles.
 | `No module named bs4` | `pip install -r requirements.txt` (Internshala parsing needs `beautifulsoup4`). |
 | `UnicodeEncodeError` in the console | Windows cp1252 console. The script forces UTF-8; run it from a UTF-8 terminal or `set PYTHONIOENCODING=utf-8`. |
 | Workday boards 404 | The site segment must match the URL exactly (`{tenant}.wd1.myworkdayjobs.com/Vantor`). A bad slug is now aborted after one request, so it costs 1s, not 34. |
-| A Workday job URL ended up in `boards.csv` | Fixed: single-segment Workday URLs carrying a requisition id (`_JR10449781`, `_j000704043`) are rejected as boards. Delete the row if an old one is still there. |
+| Workday boards 422 | `422` is Workday's "this tenant is not on this data centre" answer, not a malformed request: the `cxs` segment is required and correct. Either the tenant moved to another `wdN` host or it was retired (EY, Deloitte, KPMG and ServiceNow left Workday; CVS, Humana and UnitedHealth are on Phenom). The board is now reported once and skipped. Fix the seed with the tenant's current `{tenant}.wd{N}.myworkdayjobs.com/{site}` URL, or drop the row. |
+| A Workday job URL ended up in `boards.csv` | Fixed: the site is now the first path segment, so `/APTIV_CAREERS/job/.../apply` maps to `APTIV_CAREERS` instead of `apply`, and `/en-US/{site}/job/...` and `/wday/cxs/{tenant}/{site}/jobs` map correctly. Delete any `.../apply` row left by an older run. |
 | Too few rows | Output is India-only by default: a row must name India (country, Indian city or `IN` hint). If that is too strict for a source, set `INDIA_ONLY=0`. Otherwise edit `data/search_terms.csv` (wider matrix), set `REQUIRE_LOCATION_MATCH=0`, raise `MAX_BOARDS_PER_SITE`, or raise `MAX_AGE_DAYS` / `GOOGLE_JOBS_MAX_AGE_DAYS`. |
 | `validation_report.txt` says FAIL | Read the failing line. A freshness FAIL means the filter and the checker disagree — shouldn't happen, so report it. |
-| Requests feel slow | Raise `SCRAPE_WORKERS` (or `--workers`) to overlap more requests, or lower `REQUEST_DELAY` - the delay is the polite setting, not a bug. |
+| Requests feel slow | The delay is applied per host, not globally, so `SCRAPE_WORKERS` (or `--workers`) overlaps more distinct boards instead of queueing them. Lower `REQUEST_DELAY` only if you accept more load on one host. |
+| The run takes close to an hour | Three causes, all addressed: the old global throttle serialised every request, the full 100-title matrix was sent to Google Careers and the jobs panel, and Google Jobs ran after the boards. Now the delay is per host, both Google sources are capped at `MAX_GOOGLE_JOBS_QUERIES` / `MAX_GOOGLE_CAREERS_QUERIES` (20), and the jobs panel runs while the boards scrape. Raise the caps only if you need the long tail. |
 | First run is slow (~12 min) / `browser helper timed out` | Cold Google Jobs runs once per 12h; later runs replay the cache. Raise `GOOGLE_JOBS_TIMEOUT`, or run `--sites google_jobs` alone first so the cache is warm. |
 | `google_jobs` reports 0 returned | Google showed a consent/captcha page. The helper waits 30s, restarts the browser and retries the query twice before skipping it; if walls persist, wait a while or use `--google-jobs-mode service` with a proxy. |
 | `browser helper missing` | Create the 3.12 venv and run `camoufox fetch` (commands above), or point `GOOGLE_JOBS_PYTHON` at a Python that has Camoufox. |
@@ -629,6 +633,6 @@ the column in Excel to isolate entry-level roles.
 ## Notes
 
 - Only public, unauthenticated endpoints are used.
-- `REQUEST_DELAY` throttles every outbound call; keep it at or above `1.0`.
+- `REQUEST_DELAY` throttles outbound calls per host; keep it at or above `1.0`.
 - Scraped pages remain the property of their respective employers - this tool
   collects links and metadata for you to review.

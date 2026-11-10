@@ -444,6 +444,43 @@ class BoardUrlTests(unittest.TestCase):
             ("workday", "nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite"),
         )
 
+    def test_workday_apply_url_keeps_the_site(self):
+        # A posting URL is /{site}/job/{slug}/apply - the site is the first
+        # segment, never the trailing "apply".
+        self.assertEqual(
+            main.board_key_from_url(
+                "https://aptiv.wd5.myworkdayjobs.com/APTIV_CAREERS/job/Pune/"
+                "Software-Engineer_JR-1/apply"
+            ),
+            ("workday", "aptiv.wd5.myworkdayjobs.com/APTIV_CAREERS"),
+        )
+
+    def test_workday_locale_prefix_is_dropped(self):
+        self.assertEqual(
+            main.board_key_from_url(
+                "https://aptiv.wd5.myworkdayjobs.com/en-US/APTIV_CAREERS/job/Pune/"
+                "Software-Engineer_JR-1"
+            ),
+            ("workday", "aptiv.wd5.myworkdayjobs.com/APTIV_CAREERS"),
+        )
+
+    def test_workday_cxs_api_url_names_the_site(self):
+        self.assertEqual(
+            main.board_key_from_url(
+                "https://nvidia.wd5.myworkdayjobs.com/wday/cxs/nvidia/"
+                "NVIDIAExternalCareerSite/jobs"
+            ),
+            ("workday", "nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite"),
+        )
+
+    def test_workday_posting_without_a_site_is_ignored(self):
+        self.assertIsNone(
+            main.board_key_from_url(
+                "https://nvidia.wd5.myworkdayjobs.com/job/Pune/"
+                "Software-Engineer_JR-1"
+            )
+        )
+
     def test_probe_urls(self):
         self.assertIn("greenhouse", main.probe_url_for("greenhouse", "acme"))
         self.assertIn("lever", main.probe_url_for("lever", "acme"))

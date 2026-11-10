@@ -4,11 +4,15 @@ Every adapter is fed a canned payload through a fake client, so the suite
 never touches the network.
 """
 
+import contextlib
+import io
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -497,6 +501,84 @@ class DeltaStateTests(unittest.TestCase):
         result = self.store.sync_jobs([], [])
         self.assertEqual(result.closed, [])
         self.assertEqual(self.store.job_count(open_only=True), 1)
+
+
+class WorkdayUnavailableTests(unittest.TestCase):
+    """A dead Workday board must fail once, not once per search term."""
+
+    class FailingClient(FakeClient):
+        def __init__(self, status):
+            super().__init__()
+            self.status = status
+            self.calls = 0
+
+        def post_json_cached(self, url, payload):
+            self.calls += 1
+            response = requests.Response()
+            response.status_code = self.status
+            raise requests.HTTPError(
+                f"{self.status} Client Error", response=response
+            )
+
+    def _fetch(self, status):
+        cfg = main.Config()
+        cfg.workday_terms = ["AI", "Machine Learning", "Data Scientist"]
+        client = self.FailingClient(status)
+        with contextlib.redirect_stdout(io.StringIO()) as captured:
+            jobs = main.fetch_workday(
+                client, "ey.wd3.myworkdayjobs.com/EYCareers", cfg
+            )
+        return jobs, client.calls, captured.getvalue()
+
+    def test_422_reports_once_and_stops(self):
+        jobs, calls, output = self._fetch(422)
+        self.assertEqual(jobs, [])
+        self.assertEqual(calls, 1)
+        self.assertEqual(output.count("unavailable"), 1)
+        self.assertIn("422", output)
+        self.assertIn("data centre", output)
+
+    def test_404_reports_once_and_stops(self):
+        jobs, calls, output = self._fetch(404)
+        self.assertEqual(jobs, [])
+        self.assertEqual(calls, 1)
+        self.assertEqual(output.count("unavailable"), 1)
+        self.assertIn("not found", output)
+
+    def test_a_transient_error_only_skips_that_term(self):
+        jobs, calls, output = self._fetch(503)
+        self.assertEqual(jobs, [])
+        # 503 is not a dead board, so every term is still attempted.
+        self.assertEqual(calls, 3)
+        self.assertEqual(output.count("unavailable"), 0)
+
+
+class CappedQueriesTests(unittest.TestCase):
+    """The Google sources must not spend an hour on the 100-title matrix."""
+
+    def test_caps_to_the_broadest_terms(self):
+        self.assertEqual(main.capped_queries(["a", "b", "c"], 2), ["a", "b"])
+
+    def test_zero_disables_the_cap(self):
+        self.assertEqual(main.capped_queries(["a", "b"], 0), ["a", "b"])
+
+    def test_short_lists_are_unchanged(self):
+        self.assertEqual(main.capped_queries(["a"], 20), ["a"])
+
+    def test_google_careers_stops_at_the_cap(self):
+        cfg = main.Config()
+        cfg.titles = [f"title {index}" for index in range(50)]
+        cfg.max_google_careers_queries = 3
+        client = FakeClient(cfg, text_map={})
+        calls = []
+
+        def get_text_cached(url):
+            calls.append(url)
+            return "<html></html>"
+
+        client.get_text_cached = get_text_cached
+        main.fetch_google_careers(client, cfg)
+        self.assertEqual(len(calls), 3)
 
 
 if __name__ == "__main__":

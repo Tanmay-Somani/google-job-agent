@@ -79,7 +79,7 @@ from urllib3.util.retry import Retry
 
 from cache_db import JobSyncResult, StateStore, job_fingerprint
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 # --------------------------------------------------------------------------- #
 # Seed board list - verified working boards.  boards.csv is created from this
@@ -632,6 +632,13 @@ def split_list(value: str) -> list[str]:
     return [part.strip() for part in re.split(r"[,;\n]", value) if part.strip()]
 
 
+def capped_queries(terms: list[str], limit: int) -> list[str]:
+    """Trim a query list to ``limit`` entries, keeping the first (broadest)."""
+    if limit <= 0 or len(terms) <= limit:
+        return list(terms)
+    return list(terms[:limit])
+
+
 def html_to_text(value: str | None) -> str:
     if not value:
         return ""
@@ -921,9 +928,10 @@ class Config:
     board_jitter: float = 0.15
     delay_jitter: float = 0.25
     timeout: int = 40
-    # Number of boards/requests fetched concurrently. Board endpoints tolerate
-    # this well; the global request delay still applies across all workers.
-    workers: int = 8
+    # Number of boards/requests fetched concurrently.  The delay is applied per
+    # host, so more workers means more distinct boards in flight rather than
+    # hammering one host.
+    workers: int = 16
     user_agent: str = (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
@@ -945,6 +953,12 @@ class Config:
     google_jobs_cache: bool = True
     google_jobs_cache_hours: int = 12
     google_jobs_cache_dir: Path = Path("data/google_jobs_cache")
+    # Every query costs one request (careers) or one rendered jobs panel (jobs),
+    # and the search matrix can hold 100 titles.  The list is ordered broadest
+    # first, so capping it keeps most of the volume for a fraction of the time.
+    # Set either to 0 to disable the cap.
+    max_google_jobs_queries: int = 20
+    max_google_careers_queries: int = 20
     require_location_match: bool = True
     # Strict India-only mode: a row must prove it is in India (country, city,
     # "India" in the location, or an IN country hint).  US / Canada / global
@@ -1139,6 +1153,20 @@ class Config:
         cfg.google_jobs_cache_hours = int(
             env_get("GOOGLE_JOBS_CACHE_HOURS", "12", env_values)
         )
+        cfg.max_google_jobs_queries = int(
+            env_get(
+                "MAX_GOOGLE_JOBS_QUERIES",
+                str(cfg.max_google_jobs_queries),
+                env_values,
+            )
+        )
+        cfg.max_google_careers_queries = int(
+            env_get(
+                "MAX_GOOGLE_CAREERS_QUERIES",
+                str(cfg.max_google_careers_queries),
+                env_values,
+            )
+        )
         cfg.require_location_match = env_get(
             "REQUIRE_LOCATION_MATCH", "1", env_values
         ).lower() not in ("0", "false", "no")
@@ -1306,8 +1334,12 @@ class Client:
             else None
         )
         self._local = threading.local()
-        self._lock = threading.Lock()
-        self._last_request = 0.0
+        # Throttling is per host: one lock and one clock per host so workers on
+        # different boards never queue behind each other.  A single global
+        # clock serialised the whole run to ~2 requests/second.
+        self._throttle_lock = threading.Lock()
+        self._host_locks: dict[str, threading.Lock] = {}
+        self._host_last: dict[str, float] = {}
         self.request_count = 0
 
     def _make_session(self) -> requests.Session:
@@ -1340,16 +1372,21 @@ class Client:
         return session
 
     def _throttle(self, host: str = "") -> None:
-        # A single global clock keeps the configured delay across all workers.
-        # Board APIs get a short delay; search hosts (Google / SerpAPI / DDG)
-        # keep the full, polite REQUEST_DELAY.
-        base, jitter = self._delay_for(host)
+        # Per-host clock.  Board APIs get a short delay; search hosts
+        # (Google / SerpAPI / DDG) keep the full, polite REQUEST_DELAY.
+        key = (host or "").lower()
+        base, jitter = self._delay_for(key)
         target = base + (random.uniform(0.0, jitter) if jitter > 0 else 0.0)
-        with self._lock:
-            elapsed = time.monotonic() - self._last_request
+        with self._throttle_lock:
+            lock = self._host_locks.get(key)
+            if lock is None:
+                lock = self._host_locks[key] = threading.Lock()
+        with lock:
+            elapsed = time.monotonic() - self._host_last.get(key, 0.0)
             if elapsed < target:
                 time.sleep(target - elapsed)
-            self._last_request = time.monotonic()
+            self._host_last[key] = time.monotonic()
+        with self._throttle_lock:
             self.request_count += 1
 
     # Hosts that punish rapid requests (search engines and repost boards).
@@ -1726,6 +1763,18 @@ class SearchCache:
 # requisition id the job slugs always carry ("..._JR10449781",
 # "..._j000704043", "..._1209758-1").
 WORKDAY_REQUISITION_RE = re.compile(r"(?:_j\d{4,}|_jr\d{5,}|\d{6,})", re.IGNORECASE)
+# Workday job URLs may carry a locale prefix: /en-US/{site}/job/...
+WORKDAY_LOCALE_RE = re.compile(r"[a-z]{2}(?:[-_][a-z]{2})?", re.IGNORECASE)
+# Statuses that mean the board itself is unusable, not that one query failed.
+# 422 is Workday's "this tenant is not on this data centre" answer.
+WORKDAY_DEAD_STATUSES = frozenset({400, 403, 404, 410, 422})
+WORKDAY_STATUS_REASONS = {
+    400: "rejected the search payload",
+    403: "blocked",
+    404: "board not found",
+    410: "board removed",
+    422: "wrong data centre or retired tenant",
+}
 
 
 def board_key_from_url(url: str) -> tuple[str, str] | None:
@@ -1761,14 +1810,19 @@ def board_key_from_url(url: str) -> tuple[str, str] | None:
             return "ashby", board
 
     if host.endswith("myworkdayjobs.com"):
-        site = None
-        for index, part in enumerate(parts):
-            if part.lower() == "job" and index >= 2:
-                site = parts[index - 1]
-                break
-        if site is None and parts:
-            # Board homepages look like https://{tenant}.wd1.myworkdayjobs.com/{Site}
-            site = parts[-1]
+        # The cxs API path already names the site:
+        #   /wday/cxs/{tenant}/{site}/jobs
+        if len(parts) >= 4 and parts[0].lower() == "wday" and parts[1].lower() == "cxs":
+            site = parts[3]
+        else:
+            rest = list(parts)
+            if rest and WORKDAY_LOCALE_RE.fullmatch(rest[0]):
+                rest = rest[1:]
+            # The site is the first path segment.  A URL that starts at /job/
+            # or /apply/ is a posting with no board slug in it.
+            site = rest[0] if rest else ""
+            if site.lower() in {"job", "apply"}:
+                site = ""
         if site and not WORKDAY_REQUISITION_RE.search(site):
             return "workday", f"{host}/{site}"
 
@@ -2563,7 +2617,13 @@ def fetch_breezy(client: Client, board: str) -> list[Job]:
 
 
 def fetch_workday(client: Client, board: str, cfg: Config) -> list[Job]:
-    """Read a Workday board via its public cxs API."""
+    """Read a Workday board via its public cxs API.
+
+    The ``/wday/cxs/{tenant}/{site}/jobs`` path is the only supported shape:
+    dropping ``cxs`` yields a 404/422.  A 422 means the tenant is on a
+    different ``wdN`` data centre (or was retired), and every term fails the
+    same way, so the board is reported once instead of once per keyword.
+    """
     if "/" not in board:
         return []
     host, site = board.split("/", 1)
@@ -2585,10 +2645,11 @@ def fetch_workday(client: Client, board: str, cfg: Config) -> list[Job]:
             data = client.post_json_cached(base + "/jobs", payload)
         except requests.HTTPError as exc:
             status = exc.response.status_code if exc.response is not None else 0
-            if status == 404:
-                # A wrong board slug 404s for every term, so stop after one
-                # request instead of repeating the failure for each keyword.
-                print(f"    [workday] {board}: board not found (404)")
+            if status in WORKDAY_DEAD_STATUSES:
+                # 404 = unknown site slug, 422 = wrong data centre or retired
+                # tenant, 403 = blocked.  One message, then stop.
+                reason = WORKDAY_STATUS_REASONS.get(status, "rejected")
+                print(f"    [workday] {board}: unavailable ({status} - {reason})")
                 return []
             print(f"    [workday] {board} search {term!r}: {exc}")
             continue
@@ -3609,6 +3670,7 @@ def fetch_google_careers(
     queries = list(cfg.titles) or [cfg.google_query]
     if cfg.google_query and cfg.google_query not in queries:
         queries.append(cfg.google_query)
+    queries = capped_queries(queries, cfg.max_google_careers_queries)
 
     seen: set[str] = set()
     jobs: list[Job] = []
@@ -3954,7 +4016,10 @@ def fetch_google_jobs(
         )
         return []
 
-    queries = list(cfg.google_jobs_queries) or list(cfg.titles)
+    queries = capped_queries(
+        list(cfg.google_jobs_queries) or list(cfg.titles),
+        cfg.max_google_jobs_queries,
+    )
     seen: set[str] = set()
     jobs: list[Job] = []
     failures = 0
@@ -4192,7 +4257,10 @@ def fetch_google_jobs_browser(
     """
     notify = notify or print
     paths = google_jobs_helper_paths(cfg)
-    queries = list(cfg.google_jobs_queries) or list(cfg.titles)
+    queries = capped_queries(
+        list(cfg.google_jobs_queries) or list(cfg.titles),
+        cfg.max_google_jobs_queries,
+    )
     if not queries:
         return []
 
@@ -5397,10 +5465,20 @@ def main(argv: list[str] | None = None) -> int:
         for site in cfg.sites
         if site not in ("google", "google_jobs")
     )
-    google_queries = (len(cfg.titles) + 1) if (cfg.google_careers and "google" in cfg.sites) else 0
+    google_queries = 0
+    if cfg.google_careers and "google" in cfg.sites:
+        careers_terms = list(cfg.titles) or [cfg.google_query]
+        if cfg.google_query and cfg.google_query not in careers_terms:
+            careers_terms.append(cfg.google_query)
+        google_queries = len(
+            capped_queries(careers_terms, cfg.max_google_careers_queries)
+        )
     total_units += google_queries
     google_jobs_queries = (
-        (len(cfg.google_jobs_queries) or len(cfg.titles))
+        len(capped_queries(
+            list(cfg.google_jobs_queries) or list(cfg.titles),
+            cfg.max_google_jobs_queries,
+        ))
         if (cfg.google_jobs and "google_jobs" in cfg.sites)
         else 0
     )
@@ -5446,6 +5524,32 @@ def main(argv: list[str] | None = None) -> int:
         # row are allowed to close missing jobs in the state store, so a
         # transient failure never looks like "every job was removed".
         board_yield: dict[tuple[str, str], int] = {}
+        # Google Jobs launches its own browser batch and is the slowest source,
+        # so it starts before the board loop and is collected afterwards: the
+        # two overlap instead of running back to back.
+        google_jobs_pool: ThreadPoolExecutor | None = None
+        google_jobs_future: Any = None
+        if cfg.google_jobs and "google_jobs" in cfg.sites:
+            progress.console.print(
+                f"    [dim]google_jobs  google jobs panel ({cfg.google_jobs_mode})[/dim]"
+            )
+
+            def on_google_jobs_query() -> None:
+                nonlocal board_count
+                board_count += 1
+                estimator.advance()
+                progress.advance(task)
+
+            notify = lambda message: progress.console.print(message, markup=False)
+            google_jobs_pool = ThreadPoolExecutor(max_workers=1)
+            if cfg.google_jobs_mode == "service":
+                google_jobs_future = google_jobs_pool.submit(
+                    fetch_google_jobs, client, cfg, on_google_jobs_query, notify
+                )
+            else:
+                google_jobs_future = google_jobs_pool.submit(
+                    fetch_google_jobs_browser, cfg, on_google_jobs_query, notify
+                )
         if board_tasks:
             with ThreadPoolExecutor(
                 max_workers=max(1, min(cfg.workers, len(board_tasks)))
@@ -5483,25 +5587,16 @@ def main(argv: list[str] | None = None) -> int:
             fetched_by_site["google"] = fetch_google_careers(client, cfg, on_google_query)
 
         if cfg.google_jobs and "google_jobs" in cfg.sites:
-            progress.console.print(
-                f"    [dim]google_jobs  google jobs panel ({cfg.google_jobs_mode})[/dim]"
-            )
-
-            def on_google_jobs_query() -> None:
-                nonlocal board_count
-                board_count += 1
-                estimator.advance()
-                progress.advance(task)
-
-            notify = lambda message: progress.console.print(message, markup=False)
-            if cfg.google_jobs_mode == "service":
-                fetched_by_site["google_jobs"] = fetch_google_jobs(
-                    client, cfg, on_google_jobs_query, notify=notify
+            try:
+                fetched_by_site["google_jobs"] = google_jobs_future.result()
+            except Exception as exc:  # noqa: BLE001
+                progress.console.print(
+                    f"    [red]google_jobs[/red]: {exc}", markup=True
                 )
-            else:
-                fetched_by_site["google_jobs"] = fetch_google_jobs_browser(
-                    cfg, on_google_jobs_query, notify=notify
-                )
+                fetched_by_site["google_jobs"] = []
+            finally:
+                if google_jobs_pool is not None:
+                    google_jobs_pool.shutdown(wait=True)
 
     per_site: dict[str, list[Job]] = {}
     stats_by_site: dict[str, dict[str, int]] = {}

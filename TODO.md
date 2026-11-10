@@ -51,10 +51,23 @@
 - [x] Validation gate + `out/results/validation_report.txt` before results are shipped
 - [x] Advisory `robots.txt` check per host (reported, never enforced)
 - [x] Offline unit tests (`tests/test_parsers.py`, `tests/test_sources.py`,
-      `tests/test_phase1.py`, 123 tests, stdlib `unittest`)
+      `tests/test_phase1.py`, 139 tests, stdlib `unittest`)
 - [x] Fix: a Workday *job* URL was cached as a board slug, costing 34 failed
       requests per bad board; now rejected and aborted after one request
+- [x] Fix: Workday `422` is treated as a dead board (wrong `wdN` data centre or
+      retired tenant) and reported once, not once per search term; the site is
+      now the first path segment, so `/APTIV_CAREERS/job/.../apply`,
+      `/en-US/{site}/job/...` and `/wday/cxs/{tenant}/{site}/jobs` all resolve.
+      Seed pack refreshed: PwC, PayPal, Cigna and Qualcomm slugs/pods fixed;
+      EY, Deloitte, KPMG, ServiceNow, CVS, Humana and UnitedHealth dropped
+      (they left Workday, mostly for Phenom/SuccessFactors)
 - [x] Fix: Workday now searches 9 short terms instead of all 34 titles per board
+- [x] **Speed pass (~1h -> minutes)** - the request delay is now per host instead
+      of one global clock (that serialised the entire run), `SCRAPE_WORKERS`
+      defaults to 16, Google Careers and the jobs panel are capped at 20 queries
+      (`MAX_GOOGLE_CAREERS_QUERIES` / `MAX_GOOGLE_JOBS_QUERIES`), and the Google
+      Jobs browser batch now runs concurrently with the board scrape instead of
+      after it
 - [x] Fix: `boards.csv` reader tolerates a UTF-8 BOM
 - [x] Fix: freshness filter and validator now share one exact cutoff
 - [x] Fix: freelance / AI-trainer / annotation gigs excluded from the title match
