@@ -9,6 +9,7 @@ import io
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -145,25 +146,6 @@ class AtsAdapterTests(unittest.TestCase):
         self.assertEqual(len(jobs), 1)
         self.assertEqual(jobs[0].company, "Acme")
         self.assertEqual(jobs[0].location_raw, "Pune, IN")
-        self.assertIn("Build AI", jobs[0].description)
-
-    def test_personio_parses_the_xml_feed(self):
-        url = "https://acme.jobs.personio.de/xml"
-        body = """<?xml version="1.0" encoding="UTF-8"?>
-        <workzag-jobs><position>
-          <id>9</id><subcompany>Acme</subcompany><office>Pune</office>
-          <name>AI Engineer</name>
-          <jobDescriptions><jobDescription>
-            <name>Role</name><value><p>Build AI</p></value>
-          </jobDescription></jobDescriptions>
-          <employmentType>permanent</employmentType>
-          <createdAt>2026-01-02T00:00:00Z</createdAt>
-        </position></workzag-jobs>"""
-        client = FakeClient(text_map={url: body})
-        jobs = main.fetch_personio(client, "acme")
-        self.assertEqual(len(jobs), 1)
-        self.assertEqual(jobs[0].job_id, "9")
-        self.assertEqual(jobs[0].location_raw, "Pune")
         self.assertIn("Build AI", jobs[0].description)
 
     def test_breezy_reads_the_public_json(self):
@@ -579,6 +561,28 @@ class CappedQueriesTests(unittest.TestCase):
         client.get_text_cached = get_text_cached
         main.fetch_google_careers(client, cfg)
         self.assertEqual(len(calls), 3)
+
+
+class GoogleJobsWatchdogTests(unittest.TestCase):
+    """A wedged browser must be killed, not waited on forever."""
+
+    def test_a_silent_helper_is_stopped_by_the_deadline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "hang.py"
+            script.write_text("import time\ntime.sleep(600)\n", encoding="utf-8")
+            cfg = main.Config()
+            cfg.google_jobs_timeout = 2
+            cfg.google_jobs_silence_timeout = 5
+            messages: list[str] = []
+            started = time.monotonic()
+            result, error = main.run_google_jobs_helper(
+                Path(sys.executable), script, cfg, ["AI"], notify=messages.append
+            )
+            elapsed = time.monotonic() - started
+        self.assertEqual(result, {})
+        self.assertIn("timed out", error or "")
+        self.assertLess(elapsed, 30)
+        self.assertTrue(any("timed out" in message for message in messages))
 
 
 if __name__ == "__main__":

@@ -39,6 +39,7 @@ import html as html_lib
 import json
 import math
 import os
+import queue
 import re
 import subprocess
 import sys
@@ -79,7 +80,7 @@ from urllib3.util.retry import Retry
 
 from cache_db import JobSyncResult, StateStore, job_fingerprint
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 # --------------------------------------------------------------------------- #
 # Seed board list - verified working boards.  boards.csv is created from this
@@ -152,7 +153,6 @@ SEED_BOARDS: dict[str, list[str]] = {
     "workable": ["blueground", "getyourguide", "gorillas", "personio", "tier"],
     "recruitee": ["bunq", "channable"],
     "teamtailor": ["career", "storytel", "hemnet"],
-    "personio": ["tado"],
     "breezy": ["breezy"],
     # jobfound.org is a single aggregated Atom feed, not a family of per-tenant
     # boards, so it gets one pseudo-board named "feed".
@@ -185,7 +185,6 @@ BOARD_SITES = {
     "workable",
     "recruitee",
     "teamtailor",
-    "personio",
     "breezy",
 }
 
@@ -213,7 +212,6 @@ SITE_DOMAINS: dict[str, list[str]] = {
     "workable": ["apply.workable.com"],
     "recruitee": ["recruitee.com"],
     "teamtailor": ["teamtailor.com"],
-    "personio": ["jobs.personio.de", "jobs.personio.com"],
     "breezy": ["breezy.hr"],
 }
 
@@ -229,7 +227,6 @@ DEFAULT_DISCOVERY_QUERIES = [
     "site:apply.workable.com",
     "site:recruitee.com",
     "site:teamtailor.com",
-    "site:jobs.personio.de",
     "site:breezy.hr",
 ]
 
@@ -947,6 +944,10 @@ class Config:
     google_jobs_mode: str = "browser"
     google_jobs_url: str = "http://127.0.0.1:8000"
     google_jobs_timeout: int = 600
+    # A browser helper that stops printing is a hung browser, not a slow query.
+    # Kill it after this many seconds without a line of output and keep the
+    # queries that already finished.
+    google_jobs_silence_timeout: int = 240
     google_jobs_python: str = ""
     google_jobs_queries: list[str] = field(default_factory=list)
     google_jobs_location: str = "India"
@@ -957,7 +958,7 @@ class Config:
     # and the search matrix can hold 100 titles.  The list is ordered broadest
     # first, so capping it keeps most of the volume for a fraction of the time.
     # Set either to 0 to disable the cap.
-    max_google_jobs_queries: int = 20
+    max_google_jobs_queries: int = 10
     max_google_careers_queries: int = 20
     require_location_match: bool = True
     # Strict India-only mode: a row must prove it is in India (country, city,
@@ -1018,7 +1019,7 @@ class Config:
         default_factory=lambda: [
             "greenhouse", "lever", "ashby", "workday",
             "smartrecruiters", "workable", "recruitee", "teamtailor",
-            "personio", "breezy",
+            "breezy",
             "jobfound", "remotive", "remoteok", "arbeitnow",
             "weworkremotely", "himalayas", "internshala",
             "instahyre", "hirist", "cutshort",
@@ -1140,6 +1141,13 @@ class Config:
         )
         cfg.google_jobs_timeout = int(
             env_get("GOOGLE_JOBS_TIMEOUT", str(cfg.google_jobs_timeout), env_values)
+        )
+        cfg.google_jobs_silence_timeout = int(
+            env_get(
+                "GOOGLE_JOBS_SILENCE_TIMEOUT",
+                str(cfg.google_jobs_silence_timeout),
+                env_values,
+            )
         )
         google_jobs_queries = env_get("GOOGLE_JOBS_QUERIES", "", env_values)
         if google_jobs_queries:
@@ -1850,12 +1858,6 @@ def board_key_from_url(url: str) -> tuple[str, str] | None:
         if sub and sub not in {"www", "api"}:
             return "teamtailor", sub
 
-    for suffix in (".jobs.personio.de", ".jobs.personio.com"):
-        if host.endswith(suffix):
-            sub = host[: -len(suffix)]
-            if sub and sub not in {"www", "api"}:
-                return "personio", sub
-
     if host.endswith(".breezy.hr"):
         sub = host[: -len(".breezy.hr")]
         if sub and sub not in {"www", "api", "marketing"}:
@@ -2494,67 +2496,6 @@ def fetch_teamtailor(client: Client, board: str) -> list[Job]:
             apply_url=job_url,
             form_url=extract_google_form_url(description),
             source_page=source_page,
-            description=html_to_text(description),
-            board=board,
-            retrieved_at_utc=stamp_utc,
-            retrieved_at_local=stamp_local,
-        ))
-    return jobs
-
-
-def fetch_personio(client: Client, board: str) -> list[Job]:
-    """Read a Personio career site (public XML feed)."""
-    body = ""
-    base = ""
-    for tld in (".de", ".com"):
-        base = f"https://{board}.jobs.personio{tld}"
-        try:
-            body = client.get_text_cached(base + "/xml")
-            break
-        except Exception:  # noqa: BLE001 - try the other TLD
-            continue
-    if not body:
-        print(f"    [personio] {board}: no XML feed")
-        return []
-    try:
-        root = ET.fromstring(body)
-    except ET.ParseError as exc:
-        print(f"    [personio] {board}: invalid XML: {exc}")
-        return []
-    stamp = now_utc()
-    stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
-    jobs: list[Job] = []
-    for position in root.findall("position"):
-        position_id = position.findtext("id") or ""
-        descriptions = []
-        for block in position.findall("jobDescriptions/jobDescription"):
-            name = block.findtext("name") or ""
-            # The value wraps the actual copy in HTML (<value><p>...</p></value>),
-            # so findtext() returns "" and itertext() is needed.
-            value_node = block.find("value")
-            value = "".join(value_node.itertext()).strip() if value_node is not None else ""
-            descriptions.append(f"{name}\n{value}" if name else value)
-        description = "\n".join(descriptions)
-        posted = parse_date_any(position.findtext("createdAt"))
-        job_url = f"{base}/job/{position_id}"
-        jobs.append(Job(
-            site="personio",
-            title=position.findtext("name") or "",
-            company=position.findtext("subcompany") or board,
-            location_raw=position.findtext("office") or "",
-            employment_type=(
-                position.findtext("employmentType")
-                or position.findtext("schedule")
-                or ""
-            ),
-            posted_at_utc=iso_utc(posted),
-            posted_date=posted.date().isoformat() if posted else "",
-            source_posted_text=position.findtext("createdAt") or "",
-            job_id=position_id,
-            job_url=job_url,
-            apply_url=job_url,
-            form_url=extract_google_form_url(description),
-            source_page=base,
             description=html_to_text(description),
             board=board,
             retrieved_at_utc=stamp_utc,
@@ -4144,6 +4085,27 @@ def write_google_jobs_cache(cfg: Config, query: str, jobs: list[dict[str, Any]])
         pass
 
 
+def kill_process_tree(proc: subprocess.Popen) -> None:
+    """Kill a helper and its children (Playwright's node driver on Windows)."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            return
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
 def run_google_jobs_helper(
     python: Path,
     script: Path,
@@ -4151,8 +4113,16 @@ def run_google_jobs_helper(
     queries: list[str],
     on_query: Any = None,
     notify: Any = None,
+    deadline: float | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], str | None]:
-    """Run the Camoufox batch helper and group its jobs by query."""
+    """Run the Camoufox batch helper and group its jobs by query.
+
+    The child is watched rather than merely read.  Iterating ``proc.stdout``
+    blocks forever when the browser stalls, which is what made the run look
+    hung: the deadline was only checked after a line arrived, and a wedged
+    browser never prints one.  A reader thread feeds a queue, so both the
+    overall deadline and a no-output watchdog fire on time.
+    """
     notify = notify or print
     payload = {
         "queries": queries,
@@ -4168,12 +4138,16 @@ def run_google_jobs_helper(
         ),
         "link_cache_days": 14,
         "resolve_workers": 8,
-        "resolve_timeout": 15,
-        "browser_resolve_limit": 80,
+        # Anonymous /goto calls usually hang rather than answer, so the HTTP
+        # pass gets a short leash and the browser resolves the rest.  Spending
+        # 15s per dead link cost ~a minute per query for almost nothing.
+        "resolve_timeout": 4,
+        "browser_resolve_limit": 20,
+        "browser_resolve_seconds": 20,
         # Small batches plus a pause between queries keep Google from walling
         # the panel; a walled query is retried once the browser restarts.
         "chunk_size": 8,
-        "query_delay": 2.0,
+        "query_delay": 1.5,
         "settle_seconds": 1.0,
         "wall_cooldown": 30,
         "wall_retries": 2,
@@ -4200,35 +4174,78 @@ def run_google_jobs_helper(
             errors="replace",
             env=env,
         )
-        deadline = time.monotonic() + cfg.google_jobs_timeout
+        if deadline is None:
+            deadline = time.monotonic() + cfg.google_jobs_timeout
+        silence_limit = max(5, cfg.google_jobs_silence_timeout)
+        last_output = time.monotonic()
+        lines: queue.Queue[str | None] = queue.Queue()
+
+        def pump(stream: Any) -> None:
+            try:
+                for raw in stream:
+                    lines.put(raw)
+            except (OSError, ValueError):
+                pass
+            finally:
+                lines.put(None)
+
+        if proc.stdout is not None:
+            threading.Thread(
+                target=pump, args=(proc.stdout,), daemon=True
+            ).start()
+
         try:
-            if proc.stdout is not None:
-                for raw in proc.stdout:
-                    line = raw.rstrip()
-                    if line.startswith("progress "):
-                        parts = line.split(" ", 3)
-                        if len(parts) == 4:
-                            notify(
-                                f"    [google_jobs] {parts[3]}: "
-                                f"{parts[2]} returned"
-                            )
-                        if on_query:
-                            on_query()
-                    elif line.startswith("log "):
-                        notify(f"    [google_jobs] {line[4:]}")
-                    if time.monotonic() > deadline:
+            while True:
+                try:
+                    raw = lines.get(timeout=1.0)
+                except queue.Empty:
+                    now = time.monotonic()
+                    if now > deadline:
                         notify(
                             "    [google_jobs] browser helper timed out - "
                             "keeping the queries that already finished"
                         )
                         error = "browser helper timed out"
-                        proc.kill()
+                        kill_process_tree(proc)
                         break
+                    if now - last_output > silence_limit:
+                        notify(
+                            "    [google_jobs] browser helper silent for "
+                            f"{silence_limit}s - stopping it and keeping the "
+                            "queries that already finished"
+                        )
+                        error = "browser helper timed out"
+                        kill_process_tree(proc)
+                        break
+                    continue
+                if raw is None:
+                    break
+                last_output = time.monotonic()
+                line = raw.rstrip()
+                if line.startswith("progress "):
+                    parts = line.split(" ", 3)
+                    if len(parts) == 4:
+                        notify(
+                            f"    [google_jobs] {parts[3]}: "
+                            f"{parts[2]} returned"
+                        )
+                    if on_query:
+                        on_query()
+                elif line.startswith("log "):
+                    notify(f"    [google_jobs] {line[4:]}")
+                if time.monotonic() > deadline:
+                    notify(
+                        "    [google_jobs] browser helper timed out - "
+                        "keeping the queries that already finished"
+                    )
+                    error = "browser helper timed out"
+                    kill_process_tree(proc)
+                    break
         finally:
             try:
                 proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                kill_process_tree(proc)
         if not out_path.exists():
             notify("    [google_jobs] no output from the browser helper")
             return {}, error or "no output"
@@ -4285,19 +4302,33 @@ def fetch_google_jobs_browser(
                 "    [google_jobs] browser helper missing - expected "
                 "vendor/google-scraper/jobs_batch.py and its .venv312"
             )
-            return []
-        python, script = paths
-        BATCH = 8
-        for i in range(0, len(todo), BATCH):
-            batch = todo[i:i + BATCH]
-            fresh, err = run_google_jobs_helper(python, script, cfg, batch, on_query, notify)
-            fresh_stamp = now_utc()
-            for query, items in fresh.items():
-                items_by_query[query] = items
-                retrieved_by_query[query] = fresh_stamp
-                write_google_jobs_cache(cfg, query, items)
-            if err and not fresh:
-                break 
+            todo = []
+        else:
+            python, script = paths
+            BATCH = 8
+            # One budget for the whole phase, not one per batch, so three
+            # batches cannot silently spend 3x GOOGLE_JOBS_TIMEOUT.
+            deadline = time.monotonic() + cfg.google_jobs_timeout
+            for i in range(0, len(todo), BATCH):
+                if time.monotonic() > deadline:
+                    notify(
+                        "    [google_jobs] time budget used up - skipping the "
+                        "remaining queries"
+                    )
+                    break
+                batch = todo[i:i + BATCH]
+                fresh, err = run_google_jobs_helper(
+                    python, script, cfg, batch, on_query, notify, deadline=deadline
+                )
+                fresh_stamp = now_utc()
+                for query, items in fresh.items():
+                    items_by_query[query] = items
+                    retrieved_by_query[query] = fresh_stamp
+                    write_google_jobs_cache(cfg, query, items)
+                # A timeout means the browser is wedged; the next batch would
+                # only hang again.  Other errors are worth retrying.
+                if err and (not fresh or err.startswith("browser helper timed out")):
+                    break
     jobs: list[Job] = []
     seen: set[str] = set()
     for query in queries:
@@ -4801,8 +4832,6 @@ def probe_url_for(site: str, board: str) -> str:
         return f"https://{board}.recruitee.com/api/offers/"
     if site == "teamtailor":
         return f"https://{board}.teamtailor.com/jobs.json"
-    if site == "personio":
-        return f"https://{board}.jobs.personio.de/xml"
     if site == "breezy":
         return f"https://{board}.breezy.hr/json"
     if site == "remotive":
@@ -5205,7 +5234,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--sites",
         help="Comma separated sites: greenhouse,lever,ashby,workday,"
-        "smartrecruiters,workable,recruitee,teamtailor,personio,breezy,"
+        "smartrecruiters,workable,recruitee,teamtailor,breezy,"
         "jobfound,remotive,remoteok,arbeitnow,weworkremotely,himalayas,"
         "internshala,instahyre,hirist,cutshort,google,google_jobs",
     )
@@ -5244,7 +5273,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-boards", type=int, help="Max boards per site")
     parser.add_argument("--delay", type=float, help="Seconds between HTTP requests")
     parser.add_argument(
-        "--workers", type=int, help="Boards/requests to fetch concurrently (default 8)"
+        "--workers", type=int, help="Boards/requests to fetch concurrently (default 16)"
     )
     parser.add_argument(
         "--no-raw-cache",
@@ -5447,7 +5476,6 @@ def main(argv: list[str] | None = None) -> int:
         "workable": lambda board: fetch_workable(client, board),
         "recruitee": lambda board: fetch_recruitee(client, board),
         "teamtailor": lambda board: fetch_teamtailor(client, board),
-        "personio": lambda board: fetch_personio(client, board),
         "breezy": lambda board: fetch_breezy(client, board),
         "jobfound": lambda board: fetch_jobfound(client, board),
         "remotive": lambda board: fetch_remotive(client, board),

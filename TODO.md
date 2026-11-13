@@ -61,6 +61,12 @@
       Seed pack refreshed: PwC, PayPal, Cigna and Qualcomm slugs/pods fixed;
       EY, Deloitte, KPMG, ServiceNow, CVS, Humana and UnitedHealth dropped
       (they left Workday, mostly for Phenom/SuccessFactors)
+- [x] **Fix: the run could hang forever in the Google Jobs helper** - the parent
+      iterated `proc.stdout`, which blocks when the browser stalls, so the
+      timeout was never reached. A reader thread plus a queue now enforces the
+      deadline and a no-output watchdog (`GOOGLE_JOBS_SILENCE_TIMEOUT`), kills
+      the whole process tree (Playwright's node driver on Windows), and keeps
+      the queries that already finished. One budget covers all batches.
 - [x] Fix: Workday now searches 9 short terms instead of all 34 titles per board
 - [x] **Speed pass (~1h -> minutes)** - the request delay is now per host instead
       of one global clock (that serialised the entire run), `SCRAPE_WORKERS`

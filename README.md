@@ -110,7 +110,6 @@ out/results/       the results
   workable.csv
   recruitee.csv
   teamtailor.csv
-  personio.csv
   breezy.csv
   remotive.csv       remote-job feeds
   remoteok.csv
@@ -162,7 +161,6 @@ entirely.
 | `workable` | Workable boards | `apply.workable.com/api/v1/widget/accounts/{board}` |
 | `recruitee` | Recruitee boards | `{board}.recruitee.com/api/offers/` |
 | `teamtailor` | Teamtailor boards | `{board}.teamtailor.com/jobs.json` |
-| `personio` | Personio career sites | `{board}.jobs.personio.{de,com}/xml` |
 | `breezy` | Breezy HR boards | `{board}.breezy.hr/json` |
 | `remotive` | Remotive remote feed | `remotive.com/api/remote-jobs` |
 | `remoteok` | Remote OK feed | `remoteok.com/api` |
@@ -181,7 +179,7 @@ All are public, unauthenticated endpoints - no company ATS account needed.
 `google_jobs` is the only one that runs a real browser; the rest use plain HTTP.
 The ATS adapters are fed from the same seed list / discovery cache as
 Greenhouse, so a company that uses SmartRecruiters, Workable, Recruitee,
-Teamtailor, Personio or Breezy is scraped the same way.
+Teamtailor or Breezy is scraped the same way.
 
 ### Remote-job feeds
 
@@ -257,7 +255,7 @@ the employer's own careers page.
    to enumerate company job boards, plus `site:jobs.lever.co`,
    `site:jobs.ashbyhq.com`, `site:myworkdayjobs.com`,
    `site:jobs.smartrecruiters.com`, `site:apply.workable.com`,
-   `site:recruitee.com`, `site:teamtailor.com`, `site:jobs.personio.de` and
+   `site:recruitee.com`, `site:teamtailor.com` and
    `site:breezy.hr` for the others.
    A bare `site:` query enumerates boards far more reliably than `site:` plus
    extra terms - extra terms make Google relax the domain restriction.
@@ -316,10 +314,11 @@ A `.env` containing just the key on a single line (no `SERPAPI_KEY=`) also works
 | `GOOGLE_JOBS_MODE` | `browser` | `browser` renders the panel in Camoufox (works without CapSolver). `service` uses the local google-scraper `/jobs` API. |
 | `GOOGLE_JOBS_URL` | `http://127.0.0.1:8000` | Base URL for `GOOGLE_JOBS_MODE=service`. |
 | `GOOGLE_JOBS_TIMEOUT` | `1200` | Seconds the browser helper may run before it is stopped; finished queries are kept. |
+| `GOOGLE_JOBS_SILENCE_TIMEOUT` | `240` | Seconds of no helper output before it is treated as a hung browser and killed. |
 | `GOOGLE_JOBS_PYTHON` | - | Python with Camoufox. Empty = `vendor/google-scraper/.venv312`. |
 | `GOOGLE_JOBS_LOCATION` | `India` | Location term appended to every jobs query. |
 | `GOOGLE_JOBS_QUERIES` | matrix titles | Comma separated override for the jobs-panel queries. |
-| `MAX_GOOGLE_JOBS_QUERIES` | `20` | Cap on jobs-panel queries per run (the matrix is ordered broadest first). `0` disables the cap. |
+| `MAX_GOOGLE_JOBS_QUERIES` | `10` | Cap on jobs-panel queries per run (the matrix is ordered broadest first). `0` disables the cap. |
 | `MAX_GOOGLE_CAREERS_QUERIES` | `20` | Cap on Google Careers queries per run. `0` disables the cap. |
 | `GOOGLE_JOBS_CACHE` | `1` | Replay rendered results instead of opening a browser again. |
 | `GOOGLE_JOBS_CACHE_HOURS` | `12` | How long a rendered query result stays valid. |
@@ -349,7 +348,7 @@ A `.env` containing just the key on a single line (no `SERPAPI_KEY=`) also works
 | `SKIP_SENIOR` | `1` | Drop Senior / Lead / Mid-Level rows. |
 | `MAX_YEARS` | `2` | Drop postings that ask for more than this many years. |
 | `DESCRIPTION_LIMIT` | `800` | Characters of description kept per row. |
-| `SITES` | all twenty-two | Restrict to `greenhouse,lever,ashby,workday,smartrecruiters,workable,recruitee,teamtailor,personio,breezy,remotive,remoteok,arbeitnow,weworkremotely,himalayas,internshala,instahyre,hirist,cutshort,jobfound,google,google_jobs`. |
+| `SITES` | all twenty-one | Restrict to `greenhouse,lever,ashby,workday,smartrecruiters,workable,recruitee,teamtailor,breezy,remotive,remoteok,arbeitnow,weworkremotely,himalayas,internshala,instahyre,hirist,cutshort,jobfound,google,google_jobs`. |
 | `MAX_BOARDS_PER_SITE` | `60` | Cap on boards scraped per site. |
 
 ## Run
@@ -507,7 +506,6 @@ out/results/
   workable.csv
   recruitee.csv
   teamtailor.csv
-  personio.csv
   breezy.csv
   remotive.csv       remote-job feeds
   remoteok.csv
@@ -581,7 +579,6 @@ count as remote.
 | Workable | `published_on` (date only) |
 | Recruitee | `published_at` (`YYYY-MM-DD HH:MM:SS UTC`) |
 | Teamtailor | `date_published` (ISO-8601) |
-| Personio | `createdAt` (ISO-8601) |
 | Breezy | `published_date` (ISO-8601) |
 | Remotive / Remote OK | the feed's publication timestamp |
 | Arbeitnow | `created_at` (epoch seconds) |
@@ -624,7 +621,8 @@ the column in Excel to isolate entry-level roles.
 | Too few rows | Output is India-only by default: a row must name India (country, Indian city or `IN` hint). If that is too strict for a source, set `INDIA_ONLY=0`. Otherwise edit `data/search_terms.csv` (wider matrix), set `REQUIRE_LOCATION_MATCH=0`, raise `MAX_BOARDS_PER_SITE`, or raise `MAX_AGE_DAYS` / `GOOGLE_JOBS_MAX_AGE_DAYS`. |
 | `validation_report.txt` says FAIL | Read the failing line. A freshness FAIL means the filter and the checker disagree — shouldn't happen, so report it. |
 | Requests feel slow | The delay is applied per host, not globally, so `SCRAPE_WORKERS` (or `--workers`) overlaps more distinct boards instead of queueing them. Lower `REQUEST_DELAY` only if you accept more load on one host. |
-| The run takes close to an hour | Three causes, all addressed: the old global throttle serialised every request, the full 100-title matrix was sent to Google Careers and the jobs panel, and Google Jobs ran after the boards. Now the delay is per host, both Google sources are capped at `MAX_GOOGLE_JOBS_QUERIES` / `MAX_GOOGLE_CAREERS_QUERIES` (20), and the jobs panel runs while the boards scrape. Raise the caps only if you need the long tail. |
+| The run takes close to an hour | Three causes, all addressed: the old global throttle serialised every request, the full 100-title matrix was sent to Google Careers and the jobs panel, and Google Jobs ran after the boards. Now the delay is per host, both Google sources are capped at `MAX_GOOGLE_JOBS_QUERIES` (10) / `MAX_GOOGLE_CAREERS_QUERIES` (20), and the jobs panel runs while the boards scrape. Raise the caps only if you need the long tail. |
+| The run appears to hang at the end of the board list | Fixed: the Google Jobs helper is now watched. A silent helper (wedged browser) is killed after `GOOGLE_JOBS_SILENCE_TIMEOUT` (240s), and the whole phase is capped at `GOOGLE_JOBS_TIMEOUT` instead of once per batch. Finished queries are kept, so the next run resumes from the cache. |
 | First run is slow (~12 min) / `browser helper timed out` | Cold Google Jobs runs once per 12h; later runs replay the cache. Raise `GOOGLE_JOBS_TIMEOUT`, or run `--sites google_jobs` alone first so the cache is warm. |
 | `google_jobs` reports 0 returned | Google showed a consent/captcha page. The helper waits 30s, restarts the browser and retries the query twice before skipping it; if walls persist, wait a while or use `--google-jobs-mode service` with a proxy. |
 | `browser helper missing` | Create the 3.12 venv and run `camoufox fetch` (commands above), or point `GOOGLE_JOBS_PYTHON` at a Python that has Camoufox. |

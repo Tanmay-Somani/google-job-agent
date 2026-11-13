@@ -123,7 +123,7 @@ def read_jobs(page):
     return sp.parse_jobs(page.content()).get("jobs", [])
 
 
-def resolve_link(ctx, link):
+def resolve_link(ctx, link, timeout_ms=12000):
     """Follow a Google /goto token inside the browser context.
 
     The token is bound to the session cookies, so a plain HTTP client gets
@@ -132,7 +132,7 @@ def resolve_link(ctx, link):
     if not link or "google.com/goto" not in link:
         return link
     try:
-        response = ctx.request.get(link, max_redirects=0, timeout=30000)
+        response = ctx.request.get(link, max_redirects=0, timeout=timeout_ms)
     except Exception:  # noqa: BLE001
         return link
     location = response.headers.get("location")
@@ -392,7 +392,7 @@ def resolve_links(ctx, jobs, link_cache=None, payload=None):
                 pool.submit(http_resolve_link, link, None, timeout): link
                 for link in todo
             }
-            for future in as_completed(futures):
+            for checked, future in enumerate(as_completed(futures), 1):
                 link = futures[future]
                 try:
                     target = future.result()
@@ -400,6 +400,11 @@ def resolve_links(ctx, jobs, link_cache=None, payload=None):
                     target = ""
                 if is_usable_apply_link(target):
                     resolved[link] = target
+                if checked % 10 == 0:
+                    print(
+                        f"log resolving apply links {checked}/{len(todo)}",
+                        flush=True,
+                    )
     if RESOLVE_DEBUG:
         cached_count = len(pending) - len(todo)
         print(
@@ -411,12 +416,28 @@ def resolve_links(ctx, jobs, link_cache=None, payload=None):
     remaining = [link for link in todo if link not in resolved]
     if browser_limit > 0:
         remaining = remaining[:browser_limit]
-    for link in remaining:
+    # Bounded, chatty loop: the parent kills a helper that goes quiet, and one
+    # slow /goto must not turn a query into minutes of silence.
+    budget = max(5.0, float(payload.get("browser_resolve_seconds") or 45))
+    started = time.monotonic()
+    total_remaining = len(remaining)
+    for index, link in enumerate(remaining, 1):
+        if time.monotonic() - started > budget:
+            print(
+                f"log apply link budget used up after {index - 1}/{total_remaining}",
+                flush=True,
+            )
+            break
         target = resolve_link(ctx, link)
         if RESOLVE_DEBUG:
             print(f"log browser {(target or '')[:100]}", flush=True)
         if is_usable_apply_link(target):
             resolved[link] = target
+        if index % 5 == 0 or index == total_remaining:
+            print(
+                f"log resolving apply links {index}/{total_remaining}",
+                flush=True,
+            )
 
     stamp = time.time()
     for job in jobs:
