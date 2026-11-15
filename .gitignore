@@ -27,6 +27,7 @@ out/
 *.har
 screenshots/
 vendor/google-scraper/content/
+vendor/google-scraper/data/
 
 # OS
 .DS_Store

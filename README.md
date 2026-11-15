@@ -111,6 +111,7 @@ out/results/       the results
   recruitee.csv
   teamtailor.csv
   breezy.csv
+  jibe.csv           Jibe career sites (custom-domain boards)
   remotive.csv       remote-job feeds
   remoteok.csv
   arbeitnow.csv
@@ -162,6 +163,7 @@ entirely.
 | `recruitee` | Recruitee boards | `{board}.recruitee.com/api/offers/` |
 | `teamtailor` | Teamtailor boards | `{board}.teamtailor.com/jobs.json` |
 | `breezy` | Breezy HR boards | `{board}.breezy.hr/json` |
+| `jibe` | Jibe career sites (custom domains, e.g. `jobs.keysight.com`) | `{host}/api/jobs?limit=100&page=N` |
 | `remotive` | Remotive remote feed | `remotive.com/api/remote-jobs` |
 | `remoteok` | Remote OK feed | `remoteok.com/api` |
 | `arbeitnow` | Arbeitnow feed | `arbeitnow.com/api/job-board-api` |
@@ -180,6 +182,25 @@ All are public, unauthenticated endpoints - no company ATS account needed.
 The ATS adapters are fed from the same seed list / discovery cache as
 Greenhouse, so a company that uses SmartRecruiters, Workable, Recruitee,
 Teamtailor or Breezy is scraped the same way.
+
+### Jibe career sites
+
+Many enterprises put a **Jibe** front-end (now part of iCIMS) on a custom
+career domain such as `jobs.keysight.com`. These are not Greenhouse/Lever
+boards, but Jibe exposes the whole listing as public JSON at
+`https://{host}/api/jobs?limit=100&page=N`, including the employer's own
+`apply_url`. The board key is the host, so add a row to a seed pack:
+
+```csv
+site,board
+jibe,jobs.keysight.com
+```
+
+Only the first `MAX_JIBE_JOBS` rows are read from one host. With `INDIA_ONLY=1`
+(the default) the request asks Jibe for `country=India` first, so the cap cannot
+cut Indian roles off a large global board; if a tenant ignores that filter the
+adapter falls back to the plain listing. A Jibe site on a sub-path rather than a
+dedicated host is not supported.
 
 ### Remote-job feeds
 
@@ -332,6 +353,7 @@ A `.env` containing just the key on a single line (no `SERPAPI_KEY=`) also works
 | `DELAY_JITTER` | `0.25` | Random extra seconds added per sensitive-host request (Google, LinkedIn, ...). |
 | `MAX_SMARTRECRUITERS_DETAILS` | `40` | SmartRecruiters detail fetches per board (descriptions live on the detail endpoint). |
 | `MAX_FEED_JOBS` | `300` | Cap on entries read from one remote-job feed. |
+| `MAX_JIBE_JOBS` | `500` | Cap on rows read from one Jibe career site. |
 | `MAX_INTERNSHALA_QUERIES` | `6` | Cap on Internshala keyword listing pages fetched per run. |
 | `MAX_INSTAHYRE_JOBS` | `105` | Cap on Instahyre rows (three skill pages of 35). |
 | `MAX_HIRIST_QUERIES` | `6` | Cap on Hirist keyword queries (30 rows each) per run. |
@@ -348,7 +370,7 @@ A `.env` containing just the key on a single line (no `SERPAPI_KEY=`) also works
 | `SKIP_SENIOR` | `1` | Drop Senior / Lead / Mid-Level rows. |
 | `MAX_YEARS` | `2` | Drop postings that ask for more than this many years. |
 | `DESCRIPTION_LIMIT` | `800` | Characters of description kept per row. |
-| `SITES` | all twenty-one | Restrict to `greenhouse,lever,ashby,workday,smartrecruiters,workable,recruitee,teamtailor,breezy,remotive,remoteok,arbeitnow,weworkremotely,himalayas,internshala,instahyre,hirist,cutshort,jobfound,google,google_jobs`. |
+| `SITES` | all twenty-two | Restrict to `greenhouse,lever,ashby,workday,smartrecruiters,workable,recruitee,teamtailor,breezy,jibe,remotive,remoteok,arbeitnow,weworkremotely,himalayas,internshala,instahyre,hirist,cutshort,jobfound,google,google_jobs`. |
 | `MAX_BOARDS_PER_SITE` | `60` | Cap on boards scraped per site. |
 
 ## Run
@@ -507,6 +529,7 @@ out/results/
   recruitee.csv
   teamtailor.csv
   breezy.csv
+  jibe.csv           Jibe career sites (custom-domain boards)
   remotive.csv       remote-job feeds
   remoteok.csv
   arbeitnow.csv

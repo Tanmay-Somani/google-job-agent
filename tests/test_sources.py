@@ -171,6 +171,79 @@ class AtsAdapterTests(unittest.TestCase):
         self.assertEqual(jobs[0].location_raw, "Pune, MH")
         self.assertEqual(jobs[0].employment_type, "Full-Time")
 
+    def test_jibe_reads_the_public_api_and_the_employer_apply_url(self):
+        url = "https://jobs.acme.com/api/jobs?limit=100&page=1&country=India"
+        client = FakeClient(json_map={url: {
+            "totalCount": 1,
+            "jobs": [{"data": {
+                "slug": "42",
+                "req_id": "42",
+                "language": "en-us",
+                "title": "AI Engineer",
+                "description": "<p>Build AI</p>",
+                "qualifications": "<p>Python</p>",
+                "city": "Gurgaon",
+                "state": "Haryana",
+                "country": "India",
+                "country_code": "IN",
+                "full_location": "Gurgaon, India",
+                "location_type": "LAT_LNG",
+                "tags1": ["Regular"],
+                "tags2": ["Yes"],
+                "posted_date": "2026-11-10T01:48:00+0000",
+                "update_date": "2026-11-13T10:48:50+0000",
+                "apply_url": "https://careers.acme.icims.com/jobs/42/login",
+                "hiring_organization": "Acme Technologies",
+                "meta_data": {
+                    "canonical_url": "https://jobs.acme.com/jobs/42?lang=en-us",
+                },
+            }}],
+        }})
+        jobs = main.fetch_jibe(client, "jobs.acme.com", main.Config())
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].site, "jibe")
+        self.assertEqual(jobs[0].board, "jobs.acme.com")
+        self.assertEqual(jobs[0].job_id, "42")
+        self.assertEqual(jobs[0].company, "Acme Technologies")
+        self.assertEqual(jobs[0].location_raw, "Gurgaon, India, Remote")
+        self.assertEqual(jobs[0].posted_date, "2026-11-10")
+        self.assertEqual(jobs[0].employment_type, "Regular")
+        self.assertTrue(jobs[0].apply_url.endswith("/jobs/42/login"))
+        self.assertEqual(
+            jobs[0].job_url, "https://jobs.acme.com/jobs/42?lang=en-us"
+        )
+        self.assertIn("Build AI", jobs[0].description)
+
+    def test_jibe_host_accepts_a_pasted_job_url(self):
+        self.assertEqual(
+            main.jibe_host(
+                "https://jobs.keysight.com/external/jobs/56452?lang=en-us"
+            ),
+            "jobs.keysight.com",
+        )
+        self.assertEqual(main.jibe_host("Jobs.Keysight.com/"), "jobs.keysight.com")
+
+    def test_jibe_falls_back_to_the_unfiltered_board(self):
+        url = "https://jobs.acme.com/api/jobs?limit=100&page=1"
+        client = FakeClient(json_map={url: {
+            "totalCount": 1,
+            "jobs": [{"data": {
+                "slug": "7",
+                "req_id": "7",
+                "title": "AI Engineer",
+                "city": "Austin",
+                "country": "United States",
+                "full_location": "Austin, United States",
+                "apply_url": "https://careers.acme.icims.com/jobs/7/login",
+                "meta_data": {"canonical_url": "https://jobs.acme.com/jobs/7"},
+            }}],
+        }})
+        # The fake has no ?country=India entry, so the first request fails and
+        # the adapter retries the plain listing.
+        jobs = main.fetch_jibe(client, "jobs.acme.com", main.Config())
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].job_id, "7")
+
 
 class FeedAdapterTests(unittest.TestCase):
     def test_remotive(self):

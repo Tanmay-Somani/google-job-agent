@@ -186,6 +186,7 @@ BOARD_SITES = {
     "recruitee",
     "teamtailor",
     "breezy",
+    "jibe",
 }
 
 # Sources that expose one global feed rather than per-tenant boards.
@@ -417,10 +418,29 @@ SENIOR_TITLE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# "3+ years of experience" / "experience in 5+ years" - either order.
-YEARS_RE = re.compile(
-    r"(\d{1,2})\s*\+?\s*(?:(?:-|–|to)\s*\d{1,2}\s*)?(?:years|yrs)\b[^.\n]{0,40}?experience"
-    r"|experience[^.\n]{0,40}?(\d{1,2})\s*\+?\s*(?:(?:-|–|to)\s*\d{1,2}\s*)?(?:years|yrs)\b",
+# "3+ years of experience" / "experience in 5+ years" / "Experience: 2-5".
+# A range counts by its upper bound: a 2-5 year posting is mid-level even though
+# its low end is inside MAX_YEARS.  \ufffd is the replacement character that
+# shows up when a source publishes an en dash in the wrong encoding.
+_YEAR_DASHES = "-\u2013\u2014\u2012\u2212\ufffd"
+_YEARS_NUMBER = (
+    rf"(?<![\d.])(\d{{1,2}})\s*\+?\s*"
+    rf"(?:(?:[{_YEAR_DASHES}]|to)\s*(\d{{1,2}})\s*\+?)?"
+)
+YEARS_BEFORE_RE = re.compile(
+    _YEARS_NUMBER + r"\s*(?:years?|yrs?)(?!ly)[^.\n\d]{0,40}?experience",
+    re.IGNORECASE,
+)
+YEARS_AFTER_RE = re.compile(
+    r"experience[^.\n\d]{0,40}?" + _YEARS_NUMBER + r"\s*(?:years?|yrs?)(?!ly)",
+    re.IGNORECASE,
+)
+# "Experience: 2-5" - the number range can omit the word "years" entirely.
+# Only a label ("experience required", "experience -") may sit before the range,
+# so "experience with 2-3 languages" is not mistaken for an age requirement.
+EXPERIENCE_RANGE_RE = re.compile(
+    r"experience\s*(?:required|minimum|min\.?|level)?\s*[:\-–—]?\s*"
+    rf"(\d{{1,2}})\s*(?:[{_YEAR_DASHES}]|to)\s*(\d{{1,2}})",
     re.IGNORECASE,
 )
 
@@ -428,14 +448,20 @@ YEARS_RE = re.compile(
 def required_years(text: str | None) -> int | None:
     """Highest number of years of experience stated in the text.
 
-    Returns None when the text states no years at all - those jobs are not
-    excluded on age grounds.
+    Ranges use the upper bound ("2-5 years" -> 5).  Returns None when the text
+    states no years at all - those jobs are not excluded on age grounds.
     """
+    body = text or ""
     highest: int | None = None
-    for match in YEARS_RE.finditer(text or ""):
+    for pattern in (YEARS_BEFORE_RE, YEARS_AFTER_RE):
+        for match in pattern.finditer(body):
+            for group in (match.group(1), match.group(2)):
+                if not group:
+                    continue
+                value = int(group)
+                highest = value if highest is None else max(highest, value)
+    for match in EXPERIENCE_RANGE_RE.finditer(body):
         for group in (match.group(1), match.group(2)):
-            if not group:
-                continue
             value = int(group)
             highest = value if highest is None else max(highest, value)
     return highest
@@ -974,6 +1000,11 @@ class Config:
     # Safety cap on a single remote-job feed (all of them paginate or return a
     # few hundred entries at most).
     max_feed_jobs: int = 300
+    # Jibe career sites (jobs.company.com) return the whole board from
+    # /api/jobs in 100-row pages.  Cap the rows so one large board cannot
+    # dominate a run.  India-only runs narrow the request to ?country=India
+    # first, so the cap rarely cuts Indian roles.
+    max_jibe_jobs: int = 500
     # Internshala is fetched per title keyword (internships + jobs).  Cap the
     # number of keywords so the HTML scrape stays small and polite.
     max_internshala_queries: int = 6
@@ -1019,7 +1050,7 @@ class Config:
         default_factory=lambda: [
             "greenhouse", "lever", "ashby", "workday",
             "smartrecruiters", "workable", "recruitee", "teamtailor",
-            "breezy",
+            "breezy", "jibe",
             "jobfound", "remotive", "remoteok", "arbeitnow",
             "weworkremotely", "himalayas", "internshala",
             "instahyre", "hirist", "cutshort",
@@ -1196,6 +1227,9 @@ class Config:
         )
         cfg.max_feed_jobs = int(
             env_get("MAX_FEED_JOBS", str(cfg.max_feed_jobs), env_values)
+        )
+        cfg.max_jibe_jobs = int(
+            env_get("MAX_JIBE_JOBS", str(cfg.max_jibe_jobs), env_values)
         )
         cfg.max_internshala_queries = int(
             env_get(
@@ -2551,6 +2585,158 @@ def fetch_breezy(client: Client, board: str) -> list[Job]:
             source_page=source_page,
             description="",
             board=board,
+            retrieved_at_utc=stamp_utc,
+            retrieved_at_local=stamp_local,
+        ))
+    return jobs
+
+
+def jibe_host(board: str) -> str:
+    """Normalise a Jibe board key to its host.
+
+    A Jibe career site is a custom domain such as ``jobs.keysight.com``.  The
+    board key is stored as that host, so a pasted careers URL works too.
+    """
+    text = (board or "").strip()
+    if "://" in text:
+        text = urlparse(text).netloc or text
+    return text.strip("/").lower()
+
+
+def fetch_jibe(client: Client, board: str, cfg: Config) -> list[Job]:
+    """Read a Jibe career site through its public ``/api/jobs`` endpoint.
+
+    Jibe (now part of iCIMS) powers the custom-domain career sites used by many
+    enterprises.  The front-end calls ``https://{host}/api/jobs`` for every
+    listing, and that JSON includes the full description, location, posted date
+    and the employer's own ``apply_url``.  Rows come back in 100-job pages.
+    """
+    host = jibe_host(board)
+    if not host:
+        return []
+    page_size = 100
+    max_jobs = max(0, cfg.max_jibe_jobs) or 100
+    source_page = f"https://{host}/jobs"
+
+    def collect(query: str) -> tuple[list[dict[str, Any]], str]:
+        """Page the API, returning the parsed rows and a page-1 error (if any)."""
+        rows: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        error = ""
+        page = 1
+        total = 0
+        while len(rows) < max_jobs and page <= 50:
+            url = f"https://{host}/api/jobs?limit={page_size}&page={page}{query}"
+            try:
+                data = client.get_json_cached(url)
+            except Exception as exc:  # noqa: BLE001
+                if page == 1:
+                    error = str(exc)
+                break
+            if not isinstance(data, dict):
+                break
+            batch = data.get("jobs") or []
+            if not isinstance(batch, list) or not batch:
+                break
+            total = total or int(data.get("totalCount") or 0)
+            for item in batch:
+                body = item.get("data") if isinstance(item, dict) else None
+                if not isinstance(body, dict):
+                    continue
+                key = str(body.get("req_id") or body.get("slug") or "")
+                if key and key in seen:
+                    continue
+                if key:
+                    seen.add(key)
+                rows.append(body)
+                if len(rows) >= max_jobs:
+                    break
+            if total and len(rows) >= total:
+                break
+            if len(batch) < page_size:
+                break
+            page += 1
+        return rows, error
+
+    # Ask the API for one country up front when the run is India-only.  The
+    # per-row location filter runs later anyway, but narrowing the request
+    # means the row cap cannot cut Indian roles off a large global board.
+    country_query = "&country=India" if cfg.india_only else ""
+    raw, error = collect(country_query)
+    if error and country_query:
+        # A tenant that ignores ?country= should still be scraped normally.
+        raw, error = collect("")
+    if error and not raw:
+        print(f"    [jibe] {host}: {error}")
+
+    stamp = now_utc()
+    stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
+    jobs: list[Job] = []
+    for body in raw:
+        posted_text = str(body.get("posted_date") or "")
+        posted = parse_date_any(posted_text.replace("+0000", "+00:00"))
+        updated = parse_date_any(
+            str(body.get("update_date") or "").replace("+0000", "+00:00")
+        )
+        location_raw = body.get("full_location") or body.get("short_location") or ""
+        if not location_raw:
+            location_parts = [
+                body.get("city"),
+                body.get("state"),
+                body.get("country"),
+            ]
+            location_raw = ", ".join(str(part) for part in location_parts if part)
+        remote_flag = body.get("tags2") or []
+        if isinstance(remote_flag, str):
+            remote_flag = [remote_flag]
+        if body.get("location_type") == "ANY" or any(
+            str(flag).strip().lower() == "yes" for flag in remote_flag
+        ):
+            location_raw = f"{location_raw}, Remote".strip(", ")
+        tags = body.get("tags1") or []
+        if isinstance(tags, str):
+            tags = [tags]
+        employment = ", ".join(str(tag) for tag in tags if tag)
+        job_id = str(body.get("req_id") or body.get("slug") or "")
+        meta = body.get("meta_data") or {}
+        job_url = (
+            (meta.get("canonical_url") if isinstance(meta, dict) else "")
+            or f"https://{host}/jobs/{body.get('slug') or job_id}"
+            f"?lang={body.get('language') or 'en-us'}"
+        )
+        apply_url = body.get("apply_url") or job_url
+        description = html_to_text(body.get("description"))
+        if not description:
+            description = html_to_text(
+                " ".join(
+                    str(body.get(field) or "")
+                    for field in ("qualifications", "responsibilities")
+                )
+            )
+        jobs.append(Job(
+            site="jibe",
+            title=body.get("title", "") or "",
+            company=body.get("hiring_organization") or host,
+            location_raw=location_raw,
+            employment_type=employment,
+            posted_at_utc=iso_utc(posted),
+            posted_date=posted.date().isoformat() if posted else "",
+            updated_at_utc=iso_utc(updated),
+            source_posted_text=posted_text,
+            job_id=job_id,
+            job_url=job_url,
+            apply_url=apply_url,
+            form_url=extract_google_form_url(
+                " ".join(
+                    str(body.get(field) or "")
+                    for field in ("description", "qualifications", "responsibilities")
+                )
+            ),
+            source_page=source_page,
+            description=description,
+            country_hint=str(body.get("country") or ""),
+            city_hint=str(body.get("city") or ""),
+            board=host,
             retrieved_at_utc=stamp_utc,
             retrieved_at_local=stamp_local,
         ))
@@ -5234,7 +5420,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--sites",
         help="Comma separated sites: greenhouse,lever,ashby,workday,"
-        "smartrecruiters,workable,recruitee,teamtailor,breezy,"
+        "smartrecruiters,workable,recruitee,teamtailor,breezy,jibe,"
         "jobfound,remotive,remoteok,arbeitnow,weworkremotely,himalayas,"
         "internshala,instahyre,hirist,cutshort,google,google_jobs",
     )
@@ -5477,6 +5663,7 @@ def main(argv: list[str] | None = None) -> int:
         "recruitee": lambda board: fetch_recruitee(client, board),
         "teamtailor": lambda board: fetch_teamtailor(client, board),
         "breezy": lambda board: fetch_breezy(client, board),
+        "jibe": lambda board: fetch_jibe(client, board, cfg),
         "jobfound": lambda board: fetch_jobfound(client, board),
         "remotive": lambda board: fetch_remotive(client, board),
         "remoteok": lambda board: fetch_remoteok(client, board),

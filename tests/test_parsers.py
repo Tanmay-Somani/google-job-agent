@@ -63,8 +63,29 @@ class RequiredYearsTests(unittest.TestCase):
         self.assertEqual(main.required_years("3+ years of experience"), 3)
         self.assertEqual(main.required_years("2 years experience"), 2)
 
-    def test_range_uses_low_end(self):
-        self.assertEqual(main.required_years("0-2 years of experience"), 0)
+    def test_range_uses_high_end(self):
+        self.assertEqual(main.required_years("0-2 years of experience"), 2)
+        self.assertEqual(main.required_years("2-5 years of experience"), 5)
+
+    def test_range_without_the_word_years(self):
+        self.assertEqual(main.required_years("Experience: 2-5"), 5)
+        self.assertEqual(main.required_years("Experience- 2-5yrs"), 5)
+        self.assertEqual(main.required_years("Years of Experience: 1-4"), 4)
+
+    def test_dash_variants(self):
+        self.assertEqual(main.required_years("Experience: 2\u20134 Years"), 4)
+        self.assertEqual(main.required_years("Experience: 2\ufffd4 Years"), 4)
+        self.assertEqual(main.required_years("2 to 5 years of experience"), 5)
+
+    def test_concatenated_snippet_fields(self):
+        # The Google Jobs panel glues fields together with no separators.
+        text = "Deep Learning EngineerExperience- 2-3 YearsLocation - Noida"
+        self.assertEqual(main.required_years(text), 3)
+
+    def test_years_need_an_experience_context(self):
+        self.assertIsNone(main.required_years("The company is 25 years old."))
+        self.assertEqual(main.required_years("We are 25 years old; 3 years of experience required."), 3)
+        self.assertIsNone(main.required_years("Experience with 2-3 languages."))
 
     def test_takes_the_highest_match(self):
         text = "1+ years of experience and 7+ years of experience"
@@ -182,6 +203,19 @@ class FreshnessTests(unittest.TestCase):
         kept, stats = main.enrich_and_filter([job], self.cfg)
         self.assertEqual(len(kept), 0)
         self.assertEqual(stats["too_senior"], 1)
+
+    def test_experience_range_above_the_cap_is_dropped(self):
+        job = self.job_posted_days_ago(1)
+        job.description = "Requirements: 2-5 years of experience with Python."
+        kept, stats = main.enrich_and_filter([job], self.cfg)
+        self.assertEqual(len(kept), 0)
+        self.assertEqual(stats["too_senior"], 1)
+
+    def test_experience_range_inside_the_cap_is_kept(self):
+        job = self.job_posted_days_ago(1)
+        job.description = "Requirements: 0-2 years of experience with Python."
+        kept, _ = main.enrich_and_filter([job], self.cfg)
+        self.assertEqual(len(kept), 1)
 
     def test_title_that_does_not_match_is_dropped(self):
         kept, stats = main.enrich_and_filter([make_job(title="Warehouse Supervisor")], self.cfg)
