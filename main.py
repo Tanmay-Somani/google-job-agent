@@ -423,18 +423,44 @@ SENIOR_TITLE_RE = re.compile(
 # its low end is inside MAX_YEARS.  \ufffd is the replacement character that
 # shows up when a source publishes an en dash in the wrong encoding.
 _YEAR_DASHES = "-\u2013\u2014\u2012\u2212\ufffd"
+_YEAR_WORDS = r"(?:years?|yrs?|yoe)(?!ly)"
+_EXPERIENCE_WORD = r"(?:experience|exp\b\.?)"
 _YEARS_NUMBER = (
-    rf"(?<![\d.])(\d{{1,2}})\s*\+?\s*"
-    rf"(?:(?:[{_YEAR_DASHES}]|to)\s*(\d{{1,2}})\s*\+?)?"
+    rf"(?<![\d.])(\d{{1,2}}(?:\.\d+)?)\s*\+?\s*"
+    rf"(?:(?:[{_YEAR_DASHES}]|to)\s*(\d{{1,2}}(?:\.\d+)?)\s*\+?)?"
 )
 YEARS_BEFORE_RE = re.compile(
-    _YEARS_NUMBER + r"\s*(?:years?|yrs?)(?!ly)[^.\n\d]{0,40}?experience",
+    _YEARS_NUMBER + rf"\s*{_YEAR_WORDS}[^.\n\d]{{0,40}}?{_EXPERIENCE_WORD}",
     re.IGNORECASE,
 )
 YEARS_AFTER_RE = re.compile(
-    r"experience[^.\n\d]{0,40}?" + _YEARS_NUMBER + r"\s*(?:years?|yrs?)(?!ly)",
+    rf"{_EXPERIENCE_WORD}[^.\n\d]{{0,40}}?" + _YEARS_NUMBER
+    + rf"\s*{_YEAR_WORDS}",
     re.IGNORECASE,
 )
+# "Minimum 3 years" / "requires 2 years" state a requirement without the word
+# "experience" at all.
+MIN_YEARS_RE = re.compile(
+    rf"\b(?:minimum|min\.?|at least|requires?|required)\b[^\n\d]{{0,20}}?"
+    + _YEARS_NUMBER + rf"\s*{_YEAR_WORDS}",
+    re.IGNORECASE,
+)
+# A bare range ("1-3 years", "3-5 yrs") is a requirement in practice.  A bare
+# single number is not: "the company is 25 years old" must not filter a job.
+RANGE_YEARS_RE = re.compile(
+    rf"(?<![\d.])(\d{{1,2}}(?:\.\d+)?)\s*"
+    rf"(?:[{_YEAR_DASHES}]|to)\s*(\d{{1,2}}(?:\.\d+)?)\s*\+?\s*{_YEAR_WORDS}"
+    r"(?!s?\s+(?:ago|old|of (?:history|business))\b)",
+    re.IGNORECASE,
+)
+# "Years of Experience: 3" - a labelled single number, no second "years" word.
+LABEL_YEARS_RE = re.compile(
+    r"(?:years?|yrs?)\s*(?:of\s*)?(?:experience|exp)\s*[:\-]?\s*"
+    r"(?<![\d.])(\d{1,2}(?:\.\d+)?)(?!\d)",
+    re.IGNORECASE,
+)
+# "3+ YOE" is a years-of-experience abbreviation, so it needs no context word.
+YOE_RE = re.compile(_YEARS_NUMBER + r"\s*yoe\b", re.IGNORECASE)
 # "Experience: 2-5" - the number range can omit the word "years" entirely.
 # Only a label ("experience required", "experience -") may sit before the range,
 # so "experience with 2-3 languages" is not mistaken for an age requirement.
@@ -443,28 +469,36 @@ EXPERIENCE_RANGE_RE = re.compile(
     rf"(\d{{1,2}})\s*(?:[{_YEAR_DASHES}]|to)\s*(\d{{1,2}})",
     re.IGNORECASE,
 )
+_YEARS_PATTERNS = (
+    YEARS_BEFORE_RE,
+    YEARS_AFTER_RE,
+    MIN_YEARS_RE,
+    RANGE_YEARS_RE,
+    YOE_RE,
+    LABEL_YEARS_RE,
+    EXPERIENCE_RANGE_RE,
+)
 
 
 def required_years(text: str | None) -> int | None:
     """Highest number of years of experience stated in the text.
 
-    Ranges use the upper bound ("2-5 years" -> 5).  Returns None when the text
-    states no years at all - those jobs are not excluded on age grounds.
+    Ranges use the upper bound ("2-5 years" -> 5) and decimals round up
+    ("2.5 years" -> 3), so a posting that expects more than ``MAX_YEARS`` is
+    always caught.  Returns None when no requirement is stated at all.
     """
-    body = text or ""
-    highest: int | None = None
-    for pattern in (YEARS_BEFORE_RE, YEARS_AFTER_RE):
-        for match in pattern.finditer(body):
-            for group in (match.group(1), match.group(2)):
+    highest: float | None = None
+    for pattern in _YEARS_PATTERNS:
+        for match in pattern.finditer(text or ""):
+            for group in match.groups():
                 if not group:
                     continue
-                value = int(group)
+                value = float(group)
                 highest = value if highest is None else max(highest, value)
-    for match in EXPERIENCE_RANGE_RE.finditer(body):
-        for group in (match.group(1), match.group(2)):
-            value = int(group)
-            highest = value if highest is None else max(highest, value)
-    return highest
+    if highest is None:
+        return None
+    whole = int(highest)
+    return whole + (1 if highest > whole else 0)
 
 
 # --------------------------------------------------------------------------- #
@@ -4644,8 +4678,10 @@ def enrich_and_filter(jobs: list[Job], cfg: Config) -> tuple[list[Job], dict[str
         job.matched_location = location_hit
         job.level = detect_level(job.title, job.description)
         # Entry-level only.  The years check has to run on the full description,
-        # so it happens before the text is truncated to description_limit.
-        years = required_years(job.description)
+        # so it happens before the text is truncated to description_limit.  The
+        # title is included because some boards put the band there ("Engineer
+        # (2-4 yrs)") and leave it out of the body.
+        years = required_years(f"{job.title}\n{job.description}")
         if cfg.skip_senior and (
             job.level in {"Senior", "Lead", "Mid-Level"}
             or SENIOR_TITLE_RE.search(job.title)
@@ -4749,7 +4785,7 @@ def build_india_remote_dump(
             if EXCLUDE_TITLE_RE.search(job.title):
                 continue
             # Entry level only - a senior posting is not useful to review here.
-            years = required_years(job.description)
+            years = required_years(f"{job.title}\n{job.description}")
             if cfg.skip_senior and (
                 job.level in {"Senior", "Lead", "Mid-Level"}
                 or SENIOR_TITLE_RE.search(job.title)

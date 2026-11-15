@@ -71,6 +71,7 @@ class RequiredYearsTests(unittest.TestCase):
         self.assertEqual(main.required_years("Experience: 2-5"), 5)
         self.assertEqual(main.required_years("Experience- 2-5yrs"), 5)
         self.assertEqual(main.required_years("Years of Experience: 1-4"), 4)
+        self.assertEqual(main.required_years("Years of Experience: 3"), 3)
 
     def test_dash_variants(self):
         self.assertEqual(main.required_years("Experience: 2\u20134 Years"), 4)
@@ -86,6 +87,27 @@ class RequiredYearsTests(unittest.TestCase):
         self.assertIsNone(main.required_years("The company is 25 years old."))
         self.assertEqual(main.required_years("We are 25 years old; 3 years of experience required."), 3)
         self.assertIsNone(main.required_years("Experience with 2-3 languages."))
+
+    def test_bare_single_number_is_not_a_requirement(self):
+        self.assertIsNone(main.required_years("The company is 25 years old."))
+        self.assertIsNone(main.required_years("The company has 10-20 years of history."))
+
+    def test_decimal_years_round_up(self):
+        self.assertEqual(main.required_years("2.5 years of experience"), 3)
+        self.assertEqual(main.required_years("0.5 years of experience"), 1)
+
+    def test_experience_abbreviations(self):
+        self.assertEqual(main.required_years("3+ YOE"), 3)
+        self.assertEqual(main.required_years("Exp: 3-5 years"), 5)
+        self.assertEqual(main.required_years("3+ years of exp"), 3)
+
+    def test_minimum_without_the_word_experience(self):
+        self.assertEqual(main.required_years("Minimum 3 years"), 3)
+        self.assertEqual(main.required_years("At least 2 years in a related role"), 2)
+
+    def test_bare_range_counts_as_a_requirement(self):
+        self.assertEqual(main.required_years("1-3 years"), 3)
+        self.assertEqual(main.required_years("3-5 yrs"), 5)
 
     def test_takes_the_highest_match(self):
         text = "1+ years of experience and 7+ years of experience"

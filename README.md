@@ -368,7 +368,7 @@ A `.env` containing just the key on a single line (no `SERPAPI_KEY=`) also works
 | `RAW_CACHE_HOURS` | `24` | How long a cached board response stays valid. |
 | `ROBOTS_CHECK` | `1` | Advisory `robots.txt` check; reports findings, never blocks. |
 | `SKIP_SENIOR` | `1` | Drop Senior / Lead / Mid-Level rows. |
-| `MAX_YEARS` | `2` | Drop postings that ask for more than this many years. |
+| `MAX_YEARS` | `2` | Drop postings that ask for more than this many years. Ranges count by their upper bound, so `2-5 years` is treated as 5. |
 | `DESCRIPTION_LIMIT` | `800` | Characters of description kept per row. |
 | `SITES` | all twenty-two | Restrict to `greenhouse,lever,ashby,workday,smartrecruiters,workable,recruitee,teamtailor,breezy,jibe,remotive,remoteok,arbeitnow,weworkremotely,himalayas,internshala,instahyre,hirist,cutshort,jobfound,google,google_jobs`. |
 | `MAX_BOARDS_PER_SITE` | `60` | Cap on boards scraped per site. |
