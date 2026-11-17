@@ -117,8 +117,8 @@ class StateStoreTests(unittest.TestCase):
         )
         self.assertEqual(self.store.board_meta("greenhouse")["dead"]["enabled"], 0)
 
-        # A fresh discovery does confirm the board exists.
-        self.store.upsert_boards({"greenhouse": ["dead"]}, source="serpapi")
+        # An explicit manual add confirms the board exists again.
+        self.store.upsert_boards({"greenhouse": ["dead"]}, source="manual")
         self.assertEqual(self.store.board_meta("greenhouse")["dead"]["enabled"], 1)
 
     def test_success_clears_backoff(self):
@@ -190,22 +190,22 @@ class HarvestTests(unittest.TestCase):
         cfg = main.Config()
         jobs = [
             main.Job(
-                site="google_jobs",
+                site="remoteok",
                 title="AI Engineer",
                 apply_url="https://job-boards.greenhouse.io/acme/jobs/1",
             ),
             main.Job(
-                site="google_jobs",
+                site="remoteok",
                 title="ML Engineer",
                 apply_url="https://jobs.lever.co/beta/1234",
             ),
             main.Job(
-                site="google_jobs",
+                site="remoteok",
                 title="Data Scientist",
                 apply_url="https://jobs.ashbyhq.com/gamma/5678",
             ),
             main.Job(
-                site="google_jobs",
+                site="remoteok",
                 title="AI Engineer",
                 apply_url="https://www.linkedin.com/jobs/view/1",
             ),
@@ -223,7 +223,7 @@ class HarvestTests(unittest.TestCase):
 
 
 class HostDelayTests(unittest.TestCase):
-    def test_google_and_serpapi_are_sensitive(self):
+    def test_repost_hosts_are_sensitive(self):
         cfg = main.Config()
         temp = tempfile.TemporaryDirectory()
         cfg.state_db_file = Path(temp.name) / "state.db"
@@ -232,16 +232,16 @@ class HostDelayTests(unittest.TestCase):
         cfg.use_state_db = True
         client = main.Client(cfg)
         try:
-            self.assertTrue(client.is_sensitive_host("www.google.com"))
-            self.assertTrue(client.is_sensitive_host("serpapi.com"))
-            self.assertTrue(client.is_sensitive_host("html.duckduckgo.com"))
+            self.assertTrue(client.is_sensitive_host("www.linkedin.com"))
+            self.assertTrue(client.is_sensitive_host("www.naukri.com"))
+            self.assertTrue(client.is_sensitive_host("www.indeed.com"))
             self.assertFalse(client.is_sensitive_host("boards-api.greenhouse.io"))
             self.assertEqual(
                 client._delay_for("boards-api.greenhouse.io"),
                 (cfg.board_delay, cfg.board_jitter),
             )
             self.assertEqual(
-                client._delay_for("www.google.com"),
+                client._delay_for("www.linkedin.com"),
                 (cfg.delay, cfg.delay_jitter),
             )
         finally:

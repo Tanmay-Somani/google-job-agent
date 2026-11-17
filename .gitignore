@@ -15,10 +15,7 @@ env/
 
 # Generated data and caches
 data/raw_cache/
-data/google_jobs_cache/
-data/discovery_cache.json
 data/run_history.json
-data/serpapi_usage.json
 out/
 
 # Logs and artifacts
@@ -26,8 +23,6 @@ out/
 *.prof
 *.har
 screenshots/
-vendor/google-scraper/content/
-vendor/google-scraper/data/
 
 # OS
 .DS_Store

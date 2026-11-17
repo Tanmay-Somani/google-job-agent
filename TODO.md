@@ -6,16 +6,13 @@
 - [x] Lever adapter (`api.lever.co/v0/postings/{board}`)
 - [x] Ashby adapter (`api.ashbyhq.com/posting-api/job-board/{board}`)
 - [x] Workday adapter (`/wday/cxs/{tenant}/{site}/jobs` + per-job detail)
-- [x] Google Careers adapter (parse the embedded `ds:1` payload)
-- [x] SerpAPI discovery using bare `site:` queries to enumerate boards
-- [x] DuckDuckGo fallback with bot-challenge detection
 - [x] Seed board list + `data/boards.csv` cache that accumulates across runs
 - [x] Title and location keyword matching
 - [x] Level-of-entry labelling (title rules first, stricter description rules second)
 - [x] Country and city parsing from raw location strings + board-provided hints
 - [x] Precise timestamps: `POSTED AT (UTC)`, `UPDATED AT (UTC)`, `RETRIEVED AT (UTC)`, `RETRIEVED AT (LOCAL)`
 - [x] One CSV per site + combined Excel workbook (`Run Info`, `Summary`, per-site sheets, `All Jobs`)
-- [x] `.env` loader that accepts both `KEY=value` and a bare key on one line
+- [x] `.env` loader for local `KEY=value` overrides
 - [x] CLI flags for titles, locations, sites, delay, output dir, quick mode
 - [x] `rich` console: progress bar, elapsed time, live ETA column, results table
 - [x] Run history in `data/run_history.json`; ETA = average of previous runs with
@@ -23,7 +20,6 @@
 - [x] Search term matrix in `data/search_terms.csv` (title rows x location columns,
       `1`/`0` cells) - the single file the user edits; no CLI arguments needed
 - [x] Per-title location sets: a title only accepts the locations enabled for it
-- [x] Google Careers runs one query per enabled title instead of a single query
 - [x] Folder split: `out/results` for output, `data` for script state
 - [x] Force UTF-8 on stdout/stderr so the progress bar renders on Windows
 - [x] 34 short title keywords (AI, ML, Data Scientist, ...) instead of 27 long ones
@@ -34,8 +30,7 @@
       one timestamped file per run (never overwritten)
 - [x] **Google Form apply links** - `forms.gle` / `docs.google.com/forms` links are
       detected in every source's description (before truncation), stored in the
-      `GOOGLE FORM` column, used as `APPLY URL` when nothing else exists, and
-      ranked above reposting aggregators but below the employer's own site
+      `GOOGLE FORM` column, and used as `APPLY URL` when nothing else exists
 - [x] **jobfound.org source (`jobfound`)** - reads the public Atom feed
       `https://jobfound.org/feeds/jobs` (200 newest entries) with
       `xml.etree.ElementTree`; maps the employer apply link, company, real
@@ -45,13 +40,12 @@
       `SEED_BOARDS["workday"]` (verified: 143 postings for "AI")
 - [x] `out/results/india_remote_all.csv` - entry-level India / remote-India postings the
       title filter rejected (senior, lead and mid-level still excluded)
-- [x] Split freshness window: boards `MAX_AGE_DAYS=14`, Google Jobs
-      `GOOGLE_JOBS_MAX_AGE_DAYS=5` + SerpAPI `tbs=qdr:w`
+- [x] Freshness filter: drop board postings older than `MAX_AGE_DAYS=14`
 - [x] Raw response cache in `data/raw_cache/` (24h TTL) - repeat runs are ~5x faster
 - [x] Validation gate + `out/results/validation_report.txt` before results are shipped
 - [x] Advisory `robots.txt` check per host (reported, never enforced)
 - [x] Offline unit tests (`tests/test_parsers.py`, `tests/test_sources.py`,
-      `tests/test_phase1.py`, 139 tests, stdlib `unittest`)
+      `tests/test_phase1.py`, 128 tests, stdlib `unittest`)
 - [x] Fix: a Workday *job* URL was cached as a board slug, costing 34 failed
       requests per bad board; now rejected and aborted after one request
 - [x] Fix: Workday `422` is treated as a dead board (wrong `wdN` data centre or
@@ -61,48 +55,19 @@
       Seed pack refreshed: PwC, PayPal, Cigna and Qualcomm slugs/pods fixed;
       EY, Deloitte, KPMG, ServiceNow, CVS, Humana and UnitedHealth dropped
       (they left Workday, mostly for Phenom/SuccessFactors)
-- [x] **Fix: the run could hang forever in the Google Jobs helper** - the parent
-      iterated `proc.stdout`, which blocks when the browser stalls, so the
-      timeout was never reached. A reader thread plus a queue now enforces the
-      deadline and a no-output watchdog (`GOOGLE_JOBS_SILENCE_TIMEOUT`), kills
-      the whole process tree (Playwright's node driver on Windows), and keeps
-      the queries that already finished. One budget covers all batches.
 - [x] Fix: Workday now searches 9 short terms instead of all 34 titles per board
 - [x] **Speed pass (~1h -> minutes)** - the request delay is now per host instead
-      of one global clock (that serialised the entire run), `SCRAPE_WORKERS`
-      defaults to 16, Google Careers and the jobs panel are capped at 20 queries
-      (`MAX_GOOGLE_CAREERS_QUERIES` / `MAX_GOOGLE_JOBS_QUERIES`), and the Google
-      Jobs browser batch now runs concurrently with the board scrape instead of
-      after it
+      of one global clock (that serialised the entire run) and `SCRAPE_WORKERS`
+      defaults to 16
 - [x] Fix: `boards.csv` reader tolerates a UTF-8 BOM
 - [x] Fix: freshness filter and validator now share one exact cutoff
 - [x] Fix: freelance / AI-trainer / annotation gigs excluded from the title match
 - [x] Excel hyperlinks on `JOB URL`, `APPLY URL`, `SOURCE PAGE`; `auto_filter` covers every row
-- [x] **Google Jobs source (`google_jobs`)** - Google's jobs panel (`udm=8`) with
-      `gl=in` + `location=India`, one query per matrix title, `tbs=qdr:w`, and
-      the local `GOOGLE_JOBS_MAX_AGE_DAYS` cutoff; 5-day window respected
-- [x] **Two Google Jobs backends** - `browser` (Camoufox renders the panel and
-      parses the DOM; default) and `service` (local google-scraper `/jobs` API);
-      `--google-jobs-mode` / `--google-jobs-url`
-- [x] **Direct apply links from the panel** - `/goto?url=...` tokens are resolved
-      inside the browser session (plain HTTP gets 400); employer links are
-      preferred over LinkedIn / Naukri / Indeed / Jooble / BeBee reposts
-- [x] **Google Jobs 12h cache** (`data/google_jobs_cache/`) - warm runs skip the
-      browser; `--no-google-jobs-cache` forces a re-render
-- [x] **Vendored google-scraper** at `vendor/google-scraper/` with a Python 3.12
-      venv + Camoufox browser; `jobs_batch.py` batch helper (fresh browser every
-      8 queries, inter-query pause, wall retry after cooldown, partial results
-      cached)
-- [x] Scrape-loop integration: `google_jobs` skipped in the board loop, counted
-      in `total_units`, advanced per query, written to `google_jobs.csv`, and
-      shown in Run Info (`mode`, `service`, `location`, `queries`)
-- [x] Discovery guard: SerpAPI discovery is skipped when no board site is
-      enabled, so `--sites google_jobs` spends zero credits
 - [x] Aggregator board blocklist (`lever,jobgether`) applied when loading and
-      discovering boards; the cached row was purged (yield 28 → 7 genuine roles)
+      harvesting boards; the cached row was purged (yield 28 → 7 genuine roles)
 - [x] **Tier 1 ATS sources** - SmartRecruiters, Workable, Recruitee, Teamtailor,
       Personio and Breezy HR adapters, all fed by the existing seed packs and
-      discovery cache; discovery queries added for every new ATS
+      board cache
 - [x] **Tier 1 remote feeds** - Remotive, Remote OK, Arbeitnow, We Work Remotely
       and Himalayas; single-request JSON/RSS, pseudo-board `feed`, capped by
       `MAX_FEED_JOBS`
@@ -128,26 +93,14 @@
       Closure is scoped to boards fetched successfully this run
 - [x] **Board health + HTTP cache moved to SQLite** (`cache_db.StateStore`) with
       `data/boards.csv` kept as a readable export; `data/seeds/*.csv` packs
-- [x] **Host-aware jittered throttling** - sensitive hosts (Google, LinkedIn,
-      Naukri, Indeed, SerpAPI) use `REQUEST_DELAY` + `DELAY_JITTER`; board hosts
-      use the faster `BOARD_DELAY` + `BOARD_JITTER`
+- [x] **Host-aware jittered throttling** - sensitive hosts (LinkedIn, Naukri,
+      Indeed) use `REQUEST_DELAY` + `DELAY_JITTER`; board hosts use the faster
+      `BOARD_DELAY` + `BOARD_JITTER`
 - [x] `parse_date_any` handles ISO, RFC-2822, epoch integers and Recruitee's
       `" UTC"` suffix
 
 ## Next - highest value
 
-- [ ] **Parallel Google Jobs link resolution.** Cold runs spend ~12 minutes, and
-      almost all of it is the sequential `/goto` redirect per job. Exporting the
-      browser cookies and resolving 6 links over `requests` + a 6-thread pool
-      took **2s** in a probe. Wire that into `jobs_batch.py` (fall back to the
-      in-browser request context on failure).
-- [ ] **Resolve each job id once.** The 34 titles overlap heavily (~300 cards →
-      188 unique). Cache resolved apply links by `job id` inside the helper so a
-      job found by "AI", "AI Engineer" and "GenAI" is resolved once.
-- [ ] **Extend `APPLY_URL_AGGREGATORS`** with the reposts the panel exposes:
-      `myinternships`, `jobrapido`, `jobaaj`, `jobleads`, `simplyhired`,
-      `kitjob`, `efinancialcareers`. The helper already stops at the first
-      non-aggregator, but the main picker still treats those hosts as employers.
 - [ ] **Extract the real Workday site slug automatically.** A Workday board URL
       such as `https://erm.wd3.myworkdayjobs.com/ERM_Careers` works, but
       `.../Meijer` vs `.../MEIJER_External_Careers` does not. Today the slug is
@@ -208,8 +161,6 @@
 
 ## Robustness
 
-- [ ] **SerpAPI quota tracking** - count searches per run and stop cleanly at a
-      configurable daily budget. (Implemented for a weekly budget of 100.)
 - [x] **Checkpointing.** Board responses are checkpointed to `data/raw_cache/`,
       so an interrupted run resumes from whatever it already fetched.
 - [ ] **Partial results after each board.** Write the CSVs incrementally so a
@@ -244,11 +195,11 @@
       `relative_posted_to_datetime`, `board_key_from_url`, `load_search_matrix`
       and `robust_average` -> `tests/test_parsers.py`
 - [x] **Source + delta tests** -> `tests/test_sources.py` (ATS/feed/Internshala
-      adapters, India-only filtering, seen-jobs delta); suite is now 123 tests,
+      adapters, India-only filtering, seen-jobs delta); suite is now 128 tests,
       fully offline
 - [ ] **Add `load_search_matrix` and `robust_average` to the test suite**
-      (the current 123 cover the parsers, filters, writers, caches, sources,
-      delta store, Google Jobs mapping and validation).
+      (the current 128 cover the parsers, filters, writers, caches, sources,
+      delta store and validation).
 - [ ] **A `--dry-run`** mode that prints the plan (queries, boards, output
       files) without making any request.
 - [ ] **Pre-commit hook** running the linter and the tests.

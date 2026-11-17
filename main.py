@@ -15,19 +15,13 @@ Sources (all use public, unauthenticated endpoints)
     instahyre    https://www.instahyre.com/api/v1/job_search/  (India only)
     hirist       https://gladiator.hirist.tech/job/search  (India only)
     cutshort     https://cutshort.io/jobs/{category}  (India only, Next.js SSR)
-    google       https://www.google.com/about/careers/applications/jobs/results/
+    jibe         https://{host}/api/jobs  (Jibe/iCIMS career sites)
 
-How boards are found
-    SerpAPI `site:` queries (SERPAPI_KEY) are the primary discovery mechanism.
-    DuckDuckGo is a best-effort fallback.  A seed list of known boards ships
-    with the script and is cached in boards.csv, so the tool still produces
-    results with no search access at all.  Newly discovered boards are appended
-    to that cache, so each run widens the net.
+Boards come from data/seeds/*.csv and the data/boards.csv cache.
 
 Run
     python main.py                 # full run
     python main.py --quick         # fast smoke test (few boards)
-    python main.py --no-discovery  # only use the cached/seed board list
 """
 
 from __future__ import annotations
@@ -39,12 +33,9 @@ import html as html_lib
 import json
 import math
 import os
-import queue
 import re
-import subprocess
 import sys
 import random
-import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -88,34 +79,11 @@ VERSION = "1.3.1"
 # --------------------------------------------------------------------------- #
 # Job aggregators repost other companies' roles: the apply link points at the
 # aggregator, not the employer, and the same job arrives under many titles.
-# They are kept out of the board cache and out of discovery.
+# They are kept out of the board cache.
 AGGREGATOR_BOARDS: set[tuple[str, str]] = {
     ("lever", "jobgether"),
 }
 
-# When Google's jobs panel offers several apply links, prefer the employer's
-# own career site over a reposting aggregator.
-APPLY_URL_AGGREGATORS = (
-    "linkedin.",
-    "naukri.",
-    "indeed.",
-    "glassdoor.",
-    "jobgether.",
-    "foundit.",
-    "shine.com",
-    "monster.",
-    "timesjobs.",
-    "instahyre.",
-    "cutshort.",
-    "wellfound.",
-    "angel.co",
-    "internshala.",
-    "hirect.",
-    "apna.co",
-    "workindia.",
-    "jooble.",
-    "bebee.",
-)
 
 SEED_BOARDS: dict[str, list[str]] = {
     # Ordered by relevance to AI roles in India, so the most useful boards
@@ -173,9 +141,8 @@ SEED_BOARDS: dict[str, list[str]] = {
     "cutshort": ["feed"],
 }
 
-# Board families that are discovered through search + a board cache.  Feed and
-# query sources (jobfound, remotive, google, ...) are fetched once per run and
-# do not take part in discovery.
+# Board families that have a board cache.  Feed sources are fetched once per
+# run and have no board identity.
 BOARD_SITES = {
     "greenhouse",
     "lever",
@@ -204,32 +171,6 @@ FEED_SOURCES = {
 }
 
 # Domains that identify each board family inside a search result URL.
-SITE_DOMAINS: dict[str, list[str]] = {
-    "greenhouse": ["boards.greenhouse.io", "job-boards.greenhouse.io"],
-    "lever": ["jobs.lever.co"],
-    "ashby": ["jobs.ashbyhq.com"],
-    "workday": ["myworkdayjobs.com"],
-    "smartrecruiters": ["jobs.smartrecruiters.com", "careers.smartrecruiters.com"],
-    "workable": ["apply.workable.com"],
-    "recruitee": ["recruitee.com"],
-    "teamtailor": ["teamtailor.com"],
-    "breezy": ["breezy.hr"],
-}
-
-# Bare `site:` queries enumerate boards far more reliably than site: plus
-# extra terms (extra terms make Google relax the domain restriction).
-DEFAULT_DISCOVERY_QUERIES = [
-    "site:job-boards.greenhouse.io",
-    "site:boards.greenhouse.io",
-    "site:jobs.lever.co",
-    "site:jobs.ashbyhq.com",
-    "site:myworkdayjobs.com",
-    "site:jobs.smartrecruiters.com",
-    "site:apply.workable.com",
-    "site:recruitee.com",
-    "site:teamtailor.com",
-    "site:breezy.hr",
-]
 
 DEFAULT_TITLES = [
     "AI",
@@ -657,9 +598,7 @@ URL_COLUMNS = {"JOB URL", "APPLY URL", "GOOGLE FORM", "SOURCE PAGE"}
 def load_env_file(path: Path) -> dict[str, str]:
     """Read a .env file.
 
-    Supports normal KEY=VALUE lines and also a file that contains nothing but a
-    bare API key (the SerpAPI key format used here), which is treated as
-    SERPAPI_KEY.
+    Supports normal KEY=VALUE lines.
     """
     values: dict[str, str] = {}
     if not path.is_file():
@@ -674,8 +613,6 @@ def load_env_file(path: Path) -> dict[str, str]:
             value = value.strip().strip('"').strip("'")
             if key:
                 values[key] = value
-        elif re.fullmatch(r"[A-Za-z0-9_\-]{20,}", line):
-            values.setdefault("SERPAPI_KEY", line)
     return values
 
 
@@ -689,11 +626,6 @@ def split_list(value: str) -> list[str]:
     return [part.strip() for part in re.split(r"[,;\n]", value) if part.strip()]
 
 
-def capped_queries(terms: list[str], limit: int) -> list[str]:
-    """Trim a query list to ``limit`` entries, keeping the first (broadest)."""
-    if limit <= 0 or len(terms) <= limit:
-        return list(terms)
-    return list(terms[:limit])
 
 
 def html_to_text(value: str | None) -> str:
@@ -781,21 +713,6 @@ def parse_date_any(value: str | None) -> datetime | None:
     return moment
 
 
-def google_jobs_time_period(days: int) -> str | None:
-    """Coarse Google ``tbs`` window for the jobs panel.
-
-    Google only understands day / week / month / year, so a 4 or 5 day window
-    is requested as "week" and narrowed locally by the age filter.
-    """
-    if days <= 0:
-        return None
-    if days <= 1:
-        return "day"
-    if days <= 7:
-        return "week"
-    if days <= 31:
-        return "month"
-    return "year"
 
 
 def relative_posted_to_datetime(text: str | None, reference: datetime | None = None) -> datetime | None:
@@ -953,20 +870,9 @@ def is_india_location(
 class Config:
     titles: list[str] = field(default_factory=lambda: list(DEFAULT_TITLES))
     locations: list[str] = field(default_factory=lambda: list(DEFAULT_LOCATIONS))
-    serpapi_key: str = ""
-    search_provider: str = "auto"
-    discovery_queries: list[str] = field(default_factory=lambda: list(DEFAULT_DISCOVERY_QUERIES))
-    search_pages: int = 1
-    search_title_queries: bool = False
-    serpapi_max_searches: int = 10
-    serpapi_weekly_limit: int = 100
-    serpapi_usage_file: Path = Path("data/serpapi_usage.json")
-    search_cache_file: Path = Path("data/discovery_cache.json")
-    search_cache_hours: int = 168
     run_history_file: Path = Path("data/run_history.json")
     search_terms_file: Path = Path("data/search_terms.csv")
     matrix: SearchMatrix | None = None
-    refresh_search: bool = False
     max_boards_per_site: int = 30
     boards_file: Path = Path("data/boards.csv")
     # Curated seed packs (data/seeds/*.csv) are merged into the board list on
@@ -980,7 +886,7 @@ class Config:
     use_state_db: bool = True
     delay: float = 1.0
     # Board APIs are cheap and tolerant, so they get a shorter polite delay than
-    # the sensitive search hosts (Google, SerpAPI, DuckDuckGo).
+    # repost hosts such as LinkedIn and Naukri.
     board_delay: float = 0.35
     board_jitter: float = 0.15
     delay_jitter: float = 0.25
@@ -994,32 +900,6 @@ class Config:
         "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
     )
     proxy: str = ""
-    google_careers: bool = True
-    google_query: str = "AI Engineer"
-    google_location: str = "India"
-    # Google's jobs panel (udm=8) through the local google-scraper service.
-    # Unlike a `site:` search it accepts a location, so it returns actual
-    # Indian postings instead of foreign boards.  Free and unmetered.
-    google_jobs: bool = True
-    google_jobs_mode: str = "browser"
-    google_jobs_url: str = "http://127.0.0.1:8000"
-    google_jobs_timeout: int = 600
-    # A browser helper that stops printing is a hung browser, not a slow query.
-    # Kill it after this many seconds without a line of output and keep the
-    # queries that already finished.
-    google_jobs_silence_timeout: int = 240
-    google_jobs_python: str = ""
-    google_jobs_queries: list[str] = field(default_factory=list)
-    google_jobs_location: str = "India"
-    google_jobs_cache: bool = True
-    google_jobs_cache_hours: int = 12
-    google_jobs_cache_dir: Path = Path("data/google_jobs_cache")
-    # Every query costs one request (careers) or one rendered jobs panel (jobs),
-    # and the search matrix can hold 100 titles.  The list is ordered broadest
-    # first, so capping it keeps most of the volume for a fraction of the time.
-    # Set either to 0 to disable the cap.
-    max_google_jobs_queries: int = 10
-    max_google_careers_queries: int = 20
     require_location_match: bool = True
     # Strict India-only mode: a row must prove it is in India (country, city,
     # "India" in the location, or an IN country hint).  US / Canada / global
@@ -1066,13 +946,8 @@ class Config:
     description_limit: int = 800
     skip_senior: bool = True
     max_years: int = 2
-    # Board postings stay useful for two weeks; Google's jobs panel is the slow
-    # source, so it gets a tighter window.
+    # Board postings stay useful for two weeks.
     max_age_days: int = 14
-    google_jobs_max_age_days: int = 3
-    # Google's "past week" filter, passed to SerpAPI as `tbs`, so discovery
-    # only returns boards that still have fresh postings.
-    search_time_filter: str = "qdr:w"
     # Raw board responses are cached on disk so a re-run can re-parse without
     # re-scraping every board.
     raw_cache_dir: Path = Path("data/raw_cache")
@@ -1088,14 +963,11 @@ class Config:
             "jobfound", "remotive", "remoteok", "arbeitnow",
             "weworkremotely", "himalayas", "internshala",
             "instahyre", "hirist", "cutshort",
-            "google", "google_jobs",
         ]
     )
 
     def max_age_days_for(self, site: str) -> int:
         """Freshness window for a source (0 disables the age filter)."""
-        if site == "google_jobs":
-            return self.google_jobs_max_age_days
         return self.max_age_days
 
     @classmethod
@@ -1110,39 +982,7 @@ class Config:
         if locations:
             cfg.locations = split_list(locations)
 
-        cfg.serpapi_key = env_get("SERPAPI_KEY", "", env_values)
-        cfg.search_provider = env_get("SEARCH_PROVIDER", "auto", env_values).lower()
-        queries = env_get("SEARCH_QUERIES", "", env_values)
-        if queries:
-            cfg.discovery_queries = split_list(queries)
-        cfg.search_pages = int(env_get("SEARCH_PAGES", str(cfg.search_pages), env_values))
-        cfg.search_title_queries = env_get(
-            "SEARCH_TITLE_QUERIES", "0", env_values
-        ).lower() in ("1", "true", "yes")
-        cfg.serpapi_max_searches = int(
-            env_get("SERPAPI_MAX_SEARCHES", str(cfg.serpapi_max_searches), env_values)
-        )
-        cfg.serpapi_weekly_limit = int(
-            env_get("SERPAPI_WEEKLY_LIMIT", str(cfg.serpapi_weekly_limit), env_values)
-        )
         cfg.data_dir = Path(env_get("DATA_DIR", str(cfg.data_dir), env_values))
-        cfg.serpapi_usage_file = Path(
-            env_get(
-                "SERPAPI_USAGE_FILE",
-                str(cfg.data_dir / "serpapi_usage.json"),
-                env_values,
-            )
-        )
-        cfg.search_cache_file = Path(
-            env_get(
-                "SEARCH_CACHE_FILE",
-                str(cfg.data_dir / "discovery_cache.json"),
-                env_values,
-            )
-        )
-        cfg.search_cache_hours = int(
-            env_get("SEARCH_CACHE_HOURS", str(cfg.search_cache_hours), env_values)
-        )
         cfg.run_history_file = Path(
             env_get(
                 "RUN_HISTORY_FILE",
@@ -1189,57 +1029,6 @@ class Config:
         )
         cfg.proxy = env_get("PROXY_URL", "", env_values)
         cfg.user_agent = env_get("USER_AGENT", cfg.user_agent, env_values)
-        cfg.google_careers = env_get("INCLUDE_GOOGLE", "1", env_values).lower() not in (
-            "0", "false", "no",
-        )
-        cfg.google_query = env_get("GOOGLE_CAREERS_QUERY", cfg.google_query, env_values)
-        cfg.google_location = env_get("GOOGLE_CAREERS_LOCATION", cfg.google_location, env_values)
-        cfg.google_jobs = env_get("INCLUDE_GOOGLE_JOBS", "1", env_values).lower() not in (
-            "0", "false", "no",
-        )
-        cfg.google_jobs_url = env_get("GOOGLE_JOBS_URL", cfg.google_jobs_url, env_values)
-        cfg.google_jobs_mode = env_get(
-            "GOOGLE_JOBS_MODE", cfg.google_jobs_mode, env_values
-        ).lower()
-        cfg.google_jobs_python = env_get(
-            "GOOGLE_JOBS_PYTHON", cfg.google_jobs_python, env_values
-        )
-        cfg.google_jobs_timeout = int(
-            env_get("GOOGLE_JOBS_TIMEOUT", str(cfg.google_jobs_timeout), env_values)
-        )
-        cfg.google_jobs_silence_timeout = int(
-            env_get(
-                "GOOGLE_JOBS_SILENCE_TIMEOUT",
-                str(cfg.google_jobs_silence_timeout),
-                env_values,
-            )
-        )
-        google_jobs_queries = env_get("GOOGLE_JOBS_QUERIES", "", env_values)
-        if google_jobs_queries:
-            cfg.google_jobs_queries = split_list(google_jobs_queries)
-        cfg.google_jobs_location = env_get(
-            "GOOGLE_JOBS_LOCATION", cfg.google_jobs_location, env_values
-        )
-        cfg.google_jobs_cache = env_get(
-            "GOOGLE_JOBS_CACHE", "1", env_values
-        ).lower() not in ("0", "false", "no")
-        cfg.google_jobs_cache_hours = int(
-            env_get("GOOGLE_JOBS_CACHE_HOURS", "12", env_values)
-        )
-        cfg.max_google_jobs_queries = int(
-            env_get(
-                "MAX_GOOGLE_JOBS_QUERIES",
-                str(cfg.max_google_jobs_queries),
-                env_values,
-            )
-        )
-        cfg.max_google_careers_queries = int(
-            env_get(
-                "MAX_GOOGLE_CAREERS_QUERIES",
-                str(cfg.max_google_careers_queries),
-                env_values,
-            )
-        )
         cfg.require_location_match = env_get(
             "REQUIRE_LOCATION_MATCH", "1", env_values
         ).lower() not in ("0", "false", "no")
@@ -1306,16 +1095,6 @@ class Config:
         cfg.max_age_days = int(
             env_get("MAX_AGE_DAYS", str(cfg.max_age_days), env_values)
         )
-        cfg.google_jobs_max_age_days = int(
-            env_get(
-                "GOOGLE_JOBS_MAX_AGE_DAYS",
-                str(cfg.google_jobs_max_age_days),
-                env_values,
-            )
-        )
-        cfg.search_time_filter = env_get(
-            "SEARCH_TIME_FILTER", cfg.search_time_filter, env_values
-        ).strip()
         cfg.raw_cache_hours = int(
             env_get("RAW_CACHE_HOURS", str(cfg.raw_cache_hours), env_values)
         )
@@ -1359,20 +1138,6 @@ class Config:
             cfg.boards_file = Path(args.boards_file)
         if getattr(args, "sites", None):
             cfg.sites = [s.strip().lower() for s in split_list(args.sites)]
-        if getattr(args, "no_discovery", False):
-            cfg.search_provider = "none"
-        if getattr(args, "refresh_search", False):
-            cfg.refresh_search = True
-        if getattr(args, "no_google", False):
-            cfg.google_careers = False
-        if getattr(args, "no_google_jobs", False):
-            cfg.google_jobs = False
-        if getattr(args, "google_jobs_url", None):
-            cfg.google_jobs_url = args.google_jobs_url
-        if getattr(args, "google_jobs_mode", None):
-            cfg.google_jobs_mode = args.google_jobs_mode
-        if getattr(args, "no_google_jobs_cache", False):
-            cfg.google_jobs_cache = False
         if getattr(args, "max_boards", None):
             cfg.max_boards_per_site = args.max_boards
         if getattr(args, "delay", None) is not None:
@@ -1389,7 +1154,6 @@ class Config:
             cfg.robots_check = False
         if getattr(args, "quick", False):
             cfg.max_boards_per_site = 3
-            cfg.search_pages = 1
             cfg.max_workday_details = 10
             cfg.delay = max(cfg.delay, 0.4)
         return cfg
@@ -1448,8 +1212,8 @@ class Client:
         return session
 
     def _throttle(self, host: str = "") -> None:
-        # Per-host clock.  Board APIs get a short delay; search hosts
-        # (Google / SerpAPI / DDG) keep the full, polite REQUEST_DELAY.
+        # Per-host clock.  Board APIs get a short delay; repost hosts
+        # keep the full, polite REQUEST_DELAY.
         key = (host or "").lower()
         base, jitter = self._delay_for(key)
         target = base + (random.uniform(0.0, jitter) if jitter > 0 else 0.0)
@@ -1467,9 +1231,6 @@ class Client:
 
     # Hosts that punish rapid requests (search engines and repost boards).
     SENSITIVE_HOST_PARTS = (
-        "google.",
-        "serpapi.com",
-        "duckduckgo.com",
         "linkedin.com",
         "naukri.com",
         "indeed.com",
@@ -1641,72 +1402,6 @@ class Job:
         }
 
 
-# --------------------------------------------------------------------------- #
-# SerpAPI credit budget + discovery cache
-# --------------------------------------------------------------------------- #
-class SerpApiBudget:
-    """Tracks SerpAPI searches against a weekly allowance.
-
-    SerpAPI's free tier allows 100 Google searches per week, so the budget is
-    tracked on disk and a run never spends more than it is allowed to.
-    """
-
-    def __init__(self, path: Path, weekly_limit: int, per_run_limit: int) -> None:
-        self.path = path
-        self.weekly_limit = weekly_limit
-        self.per_run_limit = per_run_limit
-        self.used_this_week = 0
-        self.spent_this_run = 0
-        self._load()
-
-    @staticmethod
-    def _week_key(moment: datetime | None = None) -> str:
-        moment = moment or now_utc()
-        year, week, _ = moment.isocalendar()
-        return f"{year}-W{week:02d}"
-
-    def _load(self) -> None:
-        if not self.path.is_file():
-            return
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return
-        entry = data.get(self._week_key())
-        if isinstance(entry, dict):
-            self.used_this_week = int(entry.get("searches", 0) or 0)
-
-    def save(self) -> None:
-        data: dict[str, Any] = {}
-        if self.path.is_file():
-            try:
-                data = json.loads(self.path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                data = {}
-        data[self._week_key()] = {
-            "searches": self.used_this_week,
-            "last_run": iso_utc(now_utc()),
-        }
-        # Keep only the current and previous week.
-        keys = sorted(data.keys())[-2:]
-        trimmed = {key: data[key] for key in keys}
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(trimmed, indent=2), encoding="utf-8")
-
-    def remaining_week(self) -> int:
-        return max(0, self.weekly_limit - self.used_this_week)
-
-    def remaining_run(self) -> int:
-        return max(0, min(self.per_run_limit, self.remaining_week()))
-
-    def spend(self, count: int = 1) -> None:
-        self.used_this_week += count
-        self.spent_this_run += count
-
-    def reset(self) -> None:
-        self.used_this_week = 0
-        self.spent_this_run = 0
-        self.save()
 
 
 class RawCache:
@@ -1787,53 +1482,8 @@ class RawCache:
             self.stores += 1
 
 
-class SearchCache:
-    """Caches search results on disk so repeat runs cost no SerpAPI credits."""
-
-    def __init__(self, path: Path, hours: int) -> None:
-        self.path = path
-        self.hours = hours
-        self.entries: dict[str, dict[str, Any]] = {}
-        self.hits = 0
-        self.misses = 0
-        self._load()
-
-    def _load(self) -> None:
-        if not self.path.is_file():
-            return
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return
-        if isinstance(data, dict):
-            self.entries = data.get("entries", {}) or {}
-
-    def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"updated_at": iso_utc(now_utc()), "entries": self.entries}
-        self.path.write_text(json.dumps(payload, indent=1), encoding="utf-8")
-
-    def get(self, key: str) -> list[str] | None:
-        entry = self.entries.get(key)
-        if not entry:
-            return None
-        fetched = parse_iso(entry.get("fetched_at"))
-        if not fetched:
-            return None
-        age_hours = (now_utc() - fetched).total_seconds() / 3600.0
-        if age_hours > self.hours:
-            return None
-        self.hits += 1
-        return list(entry.get("links") or [])
-
-    def put(self, key: str, links: list[str]) -> None:
-        self.misses += 1
-        self.entries[key] = {"fetched_at": iso_utc(now_utc()), "links": links}
 
 
-# --------------------------------------------------------------------------- #
-# Discovery
-# --------------------------------------------------------------------------- #
 # Workday boards are addressed as <host>/<site>.  A single-segment Workday URL
 # is usually a job posting, not a board, and the two are told apart by the
 # requisition id the job slugs always carry ("..._JR10449781",
@@ -1933,149 +1583,6 @@ def board_key_from_url(url: str) -> tuple[str, str] | None:
     return None
 
 
-def serpapi_search(client: Client, query: str, page: int = 0) -> list[str]:
-    """Return result URLs for one SerpAPI query."""
-    params = {
-        "q": query,
-        "engine": "google",
-        "api_key": client.cfg.serpapi_key,
-        "hl": "en",
-        "gl": "in",
-        "num": 20,
-    }
-    # `tbs=qdr:w` restricts Google to results from the past week, so discovery
-    # only surfaces boards that still have fresh postings.
-    if client.cfg.search_time_filter:
-        params["tbs"] = client.cfg.search_time_filter
-    if page:
-        params["start"] = page * 10
-    url = "https://serpapi.com/search?" + "&".join(
-        f"{key}={quote(str(value))}" for key, value in params.items()
-    )
-    try:
-        data = client.get_json(url)
-    except Exception as exc:  # noqa: BLE001 - report and continue
-        print(f"    [serpapi] {query!r} failed: {exc}")
-        return []
-    if isinstance(data, dict) and data.get("error"):
-        print(f"    [serpapi] {query!r} error: {str(data['error'])[:160]}")
-        return []
-    results = data.get("organic_results") or []
-    links = []
-    for item in results:
-        link = item.get("link")
-        if link:
-            links.append(link)
-    return links
-
-
-def ddg_search(client: Client, query: str) -> list[str]:
-    """Best-effort DuckDuckGo HTML scrape (often blocked by a bot challenge)."""
-    url = "https://html.duckduckgo.com/html/?q=" + quote(query)
-    try:
-        body = client.get_text(url)
-    except Exception as exc:  # noqa: BLE001
-        print(f"    [ddg] {query!r} failed: {exc}")
-        return []
-    if "challenge" in body.lower() or "anomaly" in body.lower():
-        print(f"    [ddg] {query!r} hit a bot challenge - skipping")
-        return []
-    links: list[str] = []
-    for match in re.finditer(r'class="result__a"[^>]*href="([^"]+)"', body):
-        href = match.group(1).replace("&amp;", "&")
-        if "uddg=" in href:
-            target = parse_qs(urlparse(href).query).get("uddg", [href])[0]
-            href = unquote(target)
-        links.append(href)
-    return links
-
-
-def discover_boards(
-    client: Client,
-    cfg: Config,
-    budget: SerpApiBudget,
-    cache: SearchCache,
-) -> tuple[dict[str, list[str]], list[str]]:
-    """Return ({site: [board keys]}, notes)."""
-    found: dict[str, list[str]] = {site: [] for site in cfg.sites}
-    notes: list[str] = []
-    seen: set[tuple[str, str]] = set()
-
-    provider = cfg.search_provider
-    if provider == "auto":
-        provider = "serpapi" if cfg.serpapi_key else "ddg"
-    if provider == "serpapi" and not cfg.serpapi_key:
-        provider = "ddg"
-
-    if provider == "none":
-        notes.append("Search discovery disabled (--no-discovery).")
-        return found, notes
-
-    queries = list(cfg.discovery_queries)
-    if provider == "serpapi" and cfg.search_title_queries:
-        # Optional and off by default: adding a term to a `site:` query makes
-        # Google relax the domain restriction, and each extra query costs a
-        # SerpAPI credit.
-        for title in cfg.titles:
-            for domains in SITE_DOMAINS.values():
-                for domain in domains:
-                    queries.append(f"site:{domain} {title}")
-        queries = list(dict.fromkeys(queries))
-
-    for query in queries:
-        links: list[str] = []
-        if provider == "serpapi":
-            for page in range(max(1, cfg.search_pages)):
-                key = f"{query}#p{page}#tbs={cfg.search_time_filter}"
-                cached = None if cfg.refresh_search else cache.get(key)
-                if cached is not None:
-                    links.extend(cached)
-                    continue
-                if budget.remaining_run() <= 0:
-                    print(
-                        f"    [serpapi] budget reached "
-                        f"({budget.spent_this_run} used this run, "
-                        f"{budget.remaining_week()} left this week) - "
-                        f"skipping {query!r}"
-                    )
-                    break
-                budget.spend()
-                links.extend(serpapi_search(client, query, page))
-                cache.put(key, links[-20:])
-        else:
-            links.extend(ddg_search(client, query))
-
-        for link in links:
-            mapped = board_key_from_url(link)
-            if not mapped:
-                continue
-            site, board = mapped
-            if site not in found or not board:
-                continue
-            if (site, board.lower()) in AGGREGATOR_BOARDS:
-                continue
-            key = (site, board)
-            if key in seen:
-                continue
-            seen.add(key)
-            found[site].append(board)
-
-    for site in found:
-        found[site] = found[site][: cfg.max_boards_per_site]
-    notes.append(f"Discovery provider: {provider}")
-    notes.append(f"Search queries run: {len(queries)}")
-    if provider == "serpapi":
-        notes.append(
-            f"SerpAPI searches used this run: {budget.spent_this_run} "
-            f"(cache hits: {cache.hits}, live searches: {cache.misses})"
-        )
-        notes.append(
-            f"SerpAPI searches used this week: {budget.used_this_week}/"
-            f"{budget.weekly_limit}"
-        )
-    for site, boards in found.items():
-        notes.append(f"Boards discovered for {site}: {len(boards)}")
-    return found, notes
 
 
 # --------------------------------------------------------------------------- #
@@ -2141,9 +1648,9 @@ def harvest_boards_from_jobs(
 ) -> dict[str, list[str]]:
     """Turn employer apply links on scraped jobs into new board candidates.
 
-    A Google Jobs / feed row often applies through the employer's own ATS
+    A feed row often applies through the employer's own ATS
     (Greenhouse, Lever, Ashby, ...).  Those links name a board we can scrape
-    directly next run, which is free coverage: no search credits, no guessing.
+    directly next run, which is free coverage: no guessing.
     """
     found: dict[str, list[str]] = {}
     enabled = set(cfg.sites)
@@ -3820,130 +3327,10 @@ def fetch_cutshort(
     return jobs
 
 
-def fetch_google_careers(
-    client: Client, cfg: Config, on_query: Any = None
-) -> list[Job]:
-    """Read google.com/about/careers results (embedded 'ds:1' JSON payload).
-
-    One request per enabled title keyword, so every term in the search matrix
-    is actually searched.  Results are de-duplicated by job id.
-    """
-    queries = list(cfg.titles) or [cfg.google_query]
-    if cfg.google_query and cfg.google_query not in queries:
-        queries.append(cfg.google_query)
-    queries = capped_queries(queries, cfg.max_google_careers_queries)
-
-    seen: set[str] = set()
-    jobs: list[Job] = []
-    for query in queries:
-        url = (
-            "https://www.google.com/about/careers/applications/jobs/results/?"
-            + f"q={quote(query)}&location={quote(cfg.google_location)}"
-        )
-        try:
-            body = client.get_text_cached(url)
-        except Exception as exc:  # noqa: BLE001
-            print(f"    [google] {query}: {exc}")
-            if on_query:
-                on_query()
-            continue
-
-        records = parse_google_records(body)
-        stamp = now_utc()
-        stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
-        for record in records:
-            if not isinstance(record, list) or len(record) < 15:
-                continue
-            job_id = str(record[0])
-            if job_id in seen:
-                continue
-            seen.add(job_id)
-            title = record[1] or ""
-            apply_url = record[2] or ""
-            raw_description = (record[3] or [None, ""])[1] if isinstance(record[3], list) else ""
-            raw_requirements = (record[4] or [None, ""])[1] if isinstance(record[4], list) else ""
-            description = html_to_text(raw_description)
-            requirements = html_to_text(raw_requirements)
-            company = record[7] or "Google"
-            location_block = record[9] or []
-            location_raw = ""
-            city_hint = ""
-            country_hint = ""
-            if isinstance(location_block, list) and location_block:
-                first = location_block[0]
-                if isinstance(first, list):
-                    location_raw = first[0] or ""
-                    city_hint = first[2] if len(first) > 2 else ""
-                    country_hint = first[5] if len(first) > 5 else ""
-            posted = None
-            if isinstance(record[12], list) and record[12]:
-                posted = epoch_to_utc(record[12][0])
-            updated = None
-            if isinstance(record[13], list) and record[13]:
-                updated = epoch_to_utc(record[13][0])
-
-            job_url = f"https://www.google.com/about/careers/applications/jobs/results/{job_id}/"
-            jobs.append(Job(
-                site="google",
-                title=title,
-                company=company,
-                location_raw=location_raw,
-                employment_type="",
-                posted_at_utc=iso_utc(posted),
-                posted_date=posted.date().isoformat() if posted else "",
-                updated_at_utc=iso_utc(updated),
-                source_posted_text=str(record[12]) if record[12] else "",
-                job_id=job_id,
-                job_url=job_url,
-                apply_url=apply_url or job_url,
-                form_url=extract_google_form_url(
-                    str(raw_description) + " " + str(raw_requirements)
-                ),
-                source_page=url,
-                description=(description + "\n" + requirements).strip(),
-                country_hint=country_hint,
-                city_hint=city_hint,
-                board="google",
-                retrieved_at_utc=stamp_utc,
-                retrieved_at_local=stamp_local,
-            ))
-        if on_query:
-            on_query()
-    return jobs
 
 
-# --------------------------------------------------------------------------- #
-# Google jobs panel (local google-scraper service, udm=8)
-# --------------------------------------------------------------------------- #
-def service_available(base_url: str, timeout: float = 5.0) -> bool:
-    """True when the local google-scraper service answers its /health route.
-
-    A plain requests call is used on purpose: the shared Client retries
-    connection errors three times, which would make a stopped service look
-    like a slow one.
-    """
-    try:
-        response = requests.get(f"{base_url.rstrip('/')}/health", timeout=timeout)
-    except requests.RequestException:
-        return False
-    return response.ok
 
 
-def google_jobs_country_hint(location_raw: str, via: str = "") -> str:
-    """Country to assume for a Google jobs result.
-
-    The query is scoped with country=IN, so an Indian city ("Bengaluru") or
-    "Remote" can safely be assumed Indian.  A result that names a different
-    country ("Remote - US") must not be hinted, otherwise parse_location would
-    override the text and label it India.
-    """
-    text = f"{location_raw or ''} {via or ''}"
-    for name, pattern in COUNTRY_RULES:
-        if (name or "").strip().lower() == "india":
-            continue
-        if re.search(pattern, text, re.IGNORECASE):
-            return ""
-    return "India"
 
 
 GOOGLE_HOST_SUFFIXES = (
@@ -3973,24 +3360,6 @@ def is_google_url(url: str) -> bool:
     return parsed.scheme in ("http", "https") and is_google_host(parsed.netloc)
 
 
-def is_google_jobs_panel_url(url: str) -> bool:
-    """True for Google's jobs panel, its share links and /goto redirects.
-
-    These are navigation aids, never an application form, so they must not be
-    written to APPLY URL.
-    """
-    if not is_google_url(url):
-        return False
-    parsed = urlparse(url)
-    path = (parsed.path or "").lower()
-    query = (parsed.query or "").lower()
-    return (
-        "/goto" in path
-        or path in ("", "/")
-        or path.rstrip("/") in ("/search", "/url")
-        or "htidocid" in query
-        or "ibp=htl" in query
-    )
 
 
 # Google Forms are Google-hosted like the jobs panel, but unlike a panel URL
@@ -4056,556 +3425,20 @@ def detect_form_url(job: Job) -> None:
         job.apply_url = job.form_url
 
 
-def pick_apply_url(apply_links: Any, fallback: str = "") -> str:
-    """First usable employer link, a Google Form, else an aggregator link.
-
-    Google panel URLs (``/search?ibp=htl;jobs``, ``/goto``) are navigation
-    only and are never returned.  A Google Form is a real application form, so
-    it outranks a reposting aggregator.  When nothing usable is left the result
-    is blank - an honest "no link" beats a Google search page the user cannot
-    apply from.
-    """
-    candidates: list[str] = []
-    for entry in apply_links or []:
-        if not isinstance(entry, dict):
-            continue
-        link = (entry.get("link") or "").strip()
-        if not link.startswith(("http://", "https://")):
-            continue
-        if is_google_url(link) and not is_google_form_url(link):
-            continue
-        candidates.append(link)
-    employer = [
-        link
-        for link in candidates
-        if not is_google_form_url(link)
-        and not any(host in link.lower() for host in APPLY_URL_AGGREGATORS)
-    ]
-    forms = [link for link in candidates if is_google_form_url(link)]
-    aggregator = [link for link in candidates if link not in employer and link not in forms]
-    for link in employer:
-        return link
-    if forms:
-        return forms[0]
-    return aggregator[0] if aggregator else ""
 
 
-def google_jobs_result_to_job(
-    item: dict[str, Any], source_page: str, retrieved: datetime
-) -> Job | None:
-    """Map one /jobs entry to a Job, or None when it cannot be used."""
-    if not isinstance(item, dict):
-        return None
-    title = (item.get("title") or "").strip()
-    link = (item.get("link") or "").strip()
-    if not title or not link:
-        return None
-    company = (item.get("company") or "").strip()
-    location_raw = (item.get("location") or "").strip()
-    via = (item.get("via") or "").strip()
-    posted_text = str(item.get("posted") or "")
-    posted = relative_posted_to_datetime(posted_text, retrieved)
-
-    description = (item.get("description") or "").strip()
-    highlights = [
-        str(highlight).strip()
-        for highlight in (item.get("highlights") or [])
-        if str(highlight).strip()
-    ]
-    if highlights:
-        bullets = "\n".join(f"- {highlight}" for highlight in highlights)
-        description = f"{description}\n\nHighlights:\n{bullets}".strip()
-
-    job_id = str(item.get("id") or "").strip()
-    if not job_id:
-        job_id = hashlib.sha1(
-            f"{title}|{company}|{location_raw}".encode("utf-8")
-        ).hexdigest()[:16]
-
-    form_url = next(
-        (
-            (entry.get("link") or "").strip()
-            for entry in item.get("apply_links") or []
-            if isinstance(entry, dict)
-            and is_google_form_url((entry.get("link") or "").strip())
-        ),
-        "",
-    ) or extract_google_form_url(description)
-    apply_url = pick_apply_url(item.get("apply_links"), link)
-    if not apply_url and form_url:
-        apply_url = form_url
-
-    return Job(
-        site="google_jobs",
-        title=title,
-        company=company,
-        location_raw=location_raw,
-        employment_type=(item.get("employment_type") or "").strip(),
-        posted_at_utc=iso_utc(posted),
-        posted_date=posted.date().isoformat() if posted else "",
-        source_posted_text=posted_text,
-        job_id=job_id,
-        job_url=link,
-        apply_url=apply_url,
-        form_url=form_url,
-        source_page=source_page,
-        description=description,
-        country_hint=google_jobs_country_hint(location_raw, via),
-        board="panel",
-        retrieved_at_utc=iso_utc(retrieved),
-        retrieved_at_local=iso_local(retrieved),
-    )
 
 
-def fetch_google_jobs(
-    client: Client, cfg: Config, on_query: Any = None, notify: Any = None
-) -> list[Job]:
-    """Read Google's jobs panel through the local google-scraper service.
-
-    One request per title, scoped to India.  The service keeps a three-hour
-    response cache, so a re-run costs nothing.  A stopped service is reported
-    and skipped: the rest of the scrape still works.
-    """
-    notify = notify or print
-    base = (cfg.google_jobs_url or "").strip().rstrip("/")
-    if not base:
-        return []
-    if not service_available(base):
-        notify(
-            f"    [google_jobs] service not reachable at {base} - start it with "
-            "`python vendor/google-scraper/run.py`"
-        )
-        return []
-
-    queries = capped_queries(
-        list(cfg.google_jobs_queries) or list(cfg.titles),
-        cfg.max_google_jobs_queries,
-    )
-    seen: set[str] = set()
-    jobs: list[Job] = []
-    failures = 0
-    for query in queries:
-        url = (
-            f"{base}/jobs?query={quote(query)}&country=IN&language=en"
-            f"&location={quote(cfg.google_jobs_location)}"
-        )
-        try:
-            data = client.get(url, timeout=cfg.google_jobs_timeout).json()
-        except Exception as exc:  # noqa: BLE001
-            failures += 1
-            response = getattr(exc, "response", None)
-            if response is not None:
-                detail = f"HTTP {response.status_code}: {(response.text or '')[:200]}"
-            else:
-                detail = str(exc)
-            notify(f"    [google_jobs] {query}: {detail}")
-            if failures >= 2:
-                print(
-                    "    [google_jobs] two failures in a row - stopping this source "
-                    "(Google may be showing a captcha; set CAPSOLVER_API_KEY on the service)"
-                )
-                break
-            if on_query:
-                on_query()
-            continue
-
-        failures = 0
-        stamp = now_utc()
-        added = 0
-        for item in (data or {}).get("jobs") or []:
-            job = google_jobs_result_to_job(item, url, stamp)
-            if job is None or job.job_id in seen:
-                continue
-            seen.add(job.job_id)
-            jobs.append(job)
-            added += 1
-        returned = (data or {}).get("count", added)
-        notify(f"    [google_jobs] {query}: {added} new ({returned} returned)")
-        if on_query:
-            on_query()
-    return jobs
 
 
-def google_jobs_helper_paths(cfg: Config) -> tuple[Path, Path] | None:
-    """Locate the browser helper script and the Python interpreter that has
-    Camoufox installed (the venv created for vendor/google-scraper)."""
-    root = Path(__file__).resolve().parent / "vendor" / "google-scraper"
-    script = root / "jobs_batch.py"
-    if cfg.google_jobs_python:
-        python = Path(cfg.google_jobs_python)
-    elif os.name == "nt":
-        python = root / ".venv312" / "Scripts" / "python.exe"
-    else:
-        python = root / ".venv312" / "bin" / "python"
-    if not script.exists() or not python.exists():
-        return None
-    return python, script
 
 
-GOOGLE_JOBS_CACHE_VERSION = "2"
 
 
-def google_jobs_cache_file(cfg: Config, query: str) -> Path:
-    key = hashlib.sha1(
-        (
-            f"{query}|{cfg.google_jobs_location}|IN|"
-            f"{cfg.google_jobs_max_age_days}|v{GOOGLE_JOBS_CACHE_VERSION}"
-        ).encode("utf-8")
-    ).hexdigest()
-    return cfg.google_jobs_cache_dir / f"{key}.json"
 
 
-def read_google_jobs_cache_entry(
-    cfg: Config, query: str
-) -> tuple[list[dict[str, Any]], datetime] | None:
-    """Return the cached jobs plus the moment they were saved.
-
-    The save time is the reference for relative chips like "3 days ago"; using
-    the replay time instead would silently age every cached posting.
-    """
-    if not cfg.google_jobs_cache or cfg.google_jobs_cache_hours <= 0:
-        return None
-    path = google_jobs_cache_file(cfg, query)
-    if not path.exists():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    saved = parse_iso(data.get("saved_at"))
-    if saved is None:
-        return None
-    if now_utc() - saved > timedelta(hours=cfg.google_jobs_cache_hours):
-        return None
-    jobs = data.get("jobs")
-    if not isinstance(jobs, list):
-        return None
-    return jobs, saved
 
 
-def read_google_jobs_cache(cfg: Config, query: str) -> list[dict[str, Any]] | None:
-    entry = read_google_jobs_cache_entry(cfg, query)
-    return entry[0] if entry else None
-
-
-def write_google_jobs_cache(cfg: Config, query: str, jobs: list[dict[str, Any]]) -> None:
-    if not cfg.google_jobs_cache or cfg.google_jobs_cache_hours <= 0:
-        return
-    path = google_jobs_cache_file(cfg, query)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(
-                {"saved_at": iso_utc(now_utc()), "query": query, "jobs": jobs},
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
-    except OSError:
-        pass
-
-
-def kill_process_tree(proc: subprocess.Popen) -> None:
-    """Kill a helper and its children (Playwright's node driver on Windows)."""
-    if proc.poll() is not None:
-        return
-    if os.name == "nt":
-        try:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-            return
-        except OSError:
-            pass
-    try:
-        proc.kill()
-    except OSError:
-        pass
-
-
-def run_google_jobs_helper(
-    python: Path,
-    script: Path,
-    cfg: Config,
-    queries: list[str],
-    on_query: Any = None,
-    notify: Any = None,
-    deadline: float | None = None,
-) -> tuple[dict[str, list[dict[str, Any]]], str | None]:
-    """Run the Camoufox batch helper and group its jobs by query.
-
-    The child is watched rather than merely read.  Iterating ``proc.stdout``
-    blocks forever when the browser stalls, which is what made the run look
-    hung: the deadline was only checked after a line arrived, and a wedged
-    browser never prints one.  A reader thread feeds a queue, so both the
-    overall deadline and a no-output watchdog fire on time.
-    """
-    notify = notify or print
-    payload = {
-        "queries": queries,
-        "country": "IN",
-        "language": "en",
-        "location": cfg.google_jobs_location,
-        "time_period": google_jobs_time_period(cfg.google_jobs_max_age_days),
-        "resolve": True,
-        "link_cache": (
-            str(cfg.google_jobs_cache_dir / "apply_links.json")
-            if cfg.google_jobs_cache
-            else ""
-        ),
-        "link_cache_days": 14,
-        "resolve_workers": 8,
-        # Anonymous /goto calls usually hang rather than answer, so the HTTP
-        # pass gets a short leash and the browser resolves the rest.  Spending
-        # 15s per dead link cost ~a minute per query for almost nothing.
-        "resolve_timeout": 4,
-        "browser_resolve_limit": 20,
-        "browser_resolve_seconds": 20,
-        # Small batches plus a pause between queries keep Google from walling
-        # the panel; a walled query is retried once the browser restarts.
-        "chunk_size": 8,
-        "query_delay": 1.5,
-        "settle_seconds": 1.0,
-        "wall_cooldown": 30,
-        "wall_retries": 2,
-        "max_walls": 4,
-    }
-    by_query: dict[str, list[dict[str, Any]]] = {}
-    error: str | None = None
-    with tempfile.TemporaryDirectory(prefix="google-jobs-") as tmp:
-        payload_path = Path(tmp) / "payload.json"
-        out_path = Path(tmp) / "jobs.json"
-        payload_path.write_text(
-            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
-        )
-        env = dict(os.environ)
-        env["PYTHONIOENCODING"] = "utf-8"
-        env["PYTHONUNBUFFERED"] = "1"
-        proc = subprocess.Popen(
-            [str(python), str(script), str(payload_path), str(out_path)],
-            cwd=str(script.parent),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-        )
-        if deadline is None:
-            deadline = time.monotonic() + cfg.google_jobs_timeout
-        silence_limit = max(5, cfg.google_jobs_silence_timeout)
-        last_output = time.monotonic()
-        lines: queue.Queue[str | None] = queue.Queue()
-
-        def pump(stream: Any) -> None:
-            try:
-                for raw in stream:
-                    lines.put(raw)
-            except (OSError, ValueError):
-                pass
-            finally:
-                lines.put(None)
-
-        if proc.stdout is not None:
-            threading.Thread(
-                target=pump, args=(proc.stdout,), daemon=True
-            ).start()
-
-        try:
-            while True:
-                try:
-                    raw = lines.get(timeout=1.0)
-                except queue.Empty:
-                    now = time.monotonic()
-                    if now > deadline:
-                        notify(
-                            "    [google_jobs] browser helper timed out - "
-                            "keeping the queries that already finished"
-                        )
-                        error = "browser helper timed out"
-                        kill_process_tree(proc)
-                        break
-                    if now - last_output > silence_limit:
-                        notify(
-                            "    [google_jobs] browser helper silent for "
-                            f"{silence_limit}s - stopping it and keeping the "
-                            "queries that already finished"
-                        )
-                        error = "browser helper timed out"
-                        kill_process_tree(proc)
-                        break
-                    continue
-                if raw is None:
-                    break
-                last_output = time.monotonic()
-                line = raw.rstrip()
-                if line.startswith("progress "):
-                    parts = line.split(" ", 3)
-                    if len(parts) == 4:
-                        notify(
-                            f"    [google_jobs] {parts[3]}: "
-                            f"{parts[2]} returned"
-                        )
-                    if on_query:
-                        on_query()
-                elif line.startswith("log "):
-                    notify(f"    [google_jobs] {line[4:]}")
-                if time.monotonic() > deadline:
-                    notify(
-                        "    [google_jobs] browser helper timed out - "
-                        "keeping the queries that already finished"
-                    )
-                    error = "browser helper timed out"
-                    kill_process_tree(proc)
-                    break
-        finally:
-            try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                kill_process_tree(proc)
-        if not out_path.exists():
-            notify("    [google_jobs] no output from the browser helper")
-            return {}, error or "no output"
-        try:
-            data = json.loads(out_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            notify(f"    [google_jobs] unreadable helper output: {exc}")
-            return {}, error or "unreadable output"
-        if data.get("error"):
-            error = error or str(data["error"])
-            notify(f"    [google_jobs] {data['error']}")
-        for item in data.get("jobs") or []:
-            if isinstance(item, dict):
-                by_query.setdefault(str(item.get("query") or ""), []).append(item)
-    return by_query, error
-
-
-def fetch_google_jobs_browser(
-    cfg: Config, on_query: Any = None, notify: Any = None
-) -> list[Job]:
-    """Render Google's jobs panel in Camoufox (vendor/google-scraper).
-
-    Cached query results (12h by default) are replayed without starting a
-    browser, so a re-run is nearly instant.  Fresh queries run in one batch
-    and the helper streams progress lines so the run does not look frozen.
-    """
-    notify = notify or print
-    paths = google_jobs_helper_paths(cfg)
-    queries = capped_queries(
-        list(cfg.google_jobs_queries) or list(cfg.titles),
-        cfg.max_google_jobs_queries,
-    )
-    if not queries:
-        return []
-
-    items_by_query: dict[str, list[dict[str, Any]]] = {}
-    retrieved_by_query: dict[str, datetime] = {}
-    todo: list[str] = []
-    for query in queries:
-        entry = read_google_jobs_cache_entry(cfg, query)
-        if entry is None:
-            todo.append(query)
-            continue
-        items, saved_at = entry
-        items_by_query[query] = items
-        retrieved_by_query[query] = saved_at
-        notify(f"    [google_jobs] {query}: {len(items)} cached")
-        if on_query:
-            on_query()
-
-    if todo:
-        if paths is None:
-            notify(
-                "    [google_jobs] browser helper missing - expected "
-                "vendor/google-scraper/jobs_batch.py and its .venv312"
-            )
-            todo = []
-        else:
-            python, script = paths
-            BATCH = 8
-            # One budget for the whole phase, not one per batch, so three
-            # batches cannot silently spend 3x GOOGLE_JOBS_TIMEOUT.
-            deadline = time.monotonic() + cfg.google_jobs_timeout
-            for i in range(0, len(todo), BATCH):
-                if time.monotonic() > deadline:
-                    notify(
-                        "    [google_jobs] time budget used up - skipping the "
-                        "remaining queries"
-                    )
-                    break
-                batch = todo[i:i + BATCH]
-                fresh, err = run_google_jobs_helper(
-                    python, script, cfg, batch, on_query, notify, deadline=deadline
-                )
-                fresh_stamp = now_utc()
-                for query, items in fresh.items():
-                    items_by_query[query] = items
-                    retrieved_by_query[query] = fresh_stamp
-                    write_google_jobs_cache(cfg, query, items)
-                # A timeout means the browser is wedged; the next batch would
-                # only hang again.  Other errors are worth retrying.
-                if err and (not fresh or err.startswith("browser helper timed out")):
-                    break
-    jobs: list[Job] = []
-    seen: set[str] = set()
-    for query in queries:
-        page = f"https://www.google.com/search?q={quote(query)}&udm=8"
-        retrieved = retrieved_by_query.get(query) or now_utc()
-        for item in items_by_query.get(query, []):
-            job = google_jobs_result_to_job(item, page, retrieved)
-            if job is None or job.job_id in seen:
-                continue
-            seen.add(job.job_id)
-            jobs.append(job)
-    return jobs
-
-
-def parse_google_records(body: str) -> list[Any]:
-    """Extract the job records from the Google Careers 'ds:1' payload."""
-    marker = re.search(r"AF_initDataCallback\(\{key: 'ds:1'.*?data:\s*", body, re.S)
-    if not marker:
-        return []
-    array = extract_balanced_array(body, marker.end())
-    if not array:
-        return []
-    try:
-        data = json.loads(array)
-    except json.JSONDecodeError:
-        return []
-    if not isinstance(data, list) or not data:
-        return []
-    first = data[0]
-    return first if isinstance(first, list) else []
-
-
-def extract_balanced_array(text: str, start: int) -> str | None:
-    depth = 0
-    index = start
-    in_string = False
-    escaped = False
-    while index < len(text):
-        char = text[index]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-        else:
-            if char == '"':
-                in_string = True
-            elif char in "[{":
-                depth += 1
-            elif char in "]}":
-                depth -= 1
-                if depth == 0:
-                    return text[start:index + 1]
-        index += 1
-    return None
 
 
 def enrich_and_filter(jobs: list[Job], cfg: Config) -> tuple[list[Job], dict[str, int]]:
@@ -4695,18 +3528,6 @@ def enrich_and_filter(jobs: list[Job], cfg: Config) -> tuple[list[Job], dict[str
             # Same cutoff as validate_jobs uses, so the filter and the check
             # can never disagree about a posting that sits on the boundary.
             if posted and posted < now_utc() - timedelta(days=max_age):
-                stats["too_old"] += 1
-                continue
-        elif max_age and job.site == "google_jobs":
-            # Google's panel only offers day/week server-side, so the week
-            # window is narrowed here.  An undated card cannot be proven to be
-            # inside the strict window, unless its chip says it is brand new.
-            fresh_chip = re.search(
-                r"just posted|posted today|\btoday\b|\bnow\b",
-                job.source_posted_text or "",
-                re.IGNORECASE,
-            )
-            if not fresh_chip:
                 stats["too_old"] += 1
                 continue
         detect_form_url(job)
@@ -4941,20 +3762,6 @@ def validate_jobs(jobs: list[Job], cfg: Config, scraped: int = 0) -> ValidationR
         f"{len(form_rows)}/{len(jobs)} row(s) carry a Google Form application link",
     )
 
-    google_apply_rows = [
-        job
-        for job in jobs
-        if job.site == "google_jobs"
-        and is_google_url(job.apply_url or "")
-        and not is_google_form_url(job.apply_url or "")
-    ]
-    report.add(
-        "Google Jobs apply links",
-        not google_apply_rows,
-        f"{len(google_apply_rows)} google_jobs row(s) still point at a Google "
-        "panel/goto URL instead of an employer",
-        fatal=bool(google_apply_rows),
-    )
 
     duplicates = len(with_apply) - len(set(with_apply))
     report.add(
@@ -4972,30 +3779,20 @@ def validate_jobs(jobs: list[Job], cfg: Config, scraped: int = 0) -> ValidationR
     )
 
     board_limit = cfg.max_age_days
-    google_limit = cfg.google_jobs_max_age_days
-    if board_limit or google_limit:
+    if board_limit:
         stale = 0
-        stale_google = 0
         undated = 0
         for job in jobs:
-            limit = cfg.max_age_days_for(job.site)
-            if not limit:
-                continue
             posted = parse_iso(job.posted_at_utc)
             if posted is None:
                 undated += 1
-            elif posted < now_utc() - timedelta(days=limit):
-                if job.site == "google_jobs":
-                    stale_google += 1
-                else:
-                    stale += 1
+            elif posted < now_utc() - timedelta(days=board_limit):
+                stale += 1
         report.add(
-            f"Freshness (boards <= {board_limit}d, google_jobs <= {google_limit}d)",
-            stale == 0 and stale_google == 0,
-            f"{stale} board row(s) older than {board_limit} days, "
-            f"{stale_google} google_jobs row(s) older than {google_limit} days, "
-            f"{undated} without a date",
-            fatal=stale > 0 or stale_google > 0,
+            f"Freshness (boards <= {board_limit}d)",
+            stale == 0,
+            f"{stale} row(s) older than {board_limit} days, {undated} without a date",
+            fatal=stale > 0,
         )
 
     senior_rows = [
@@ -5074,8 +3871,6 @@ def probe_url_for(site: str, board: str) -> str:
         return HIRIST_API_URL
     if site == "cutshort":
         return CUTSHORT_LISTING_URL.format(slug="artificial-intelligence-ai-jobs")
-    if site == "google":
-        return "https://www.google.com/about/careers/applications/jobs/results/"
     if site == "jobfound":
         return JOBFOUND_FEED_URL
     return ""
@@ -5095,9 +3890,6 @@ def check_robots(client: Client, boards: dict[str, list[str]]) -> list[tuple[str
             url = probe_url_for(site, board)
             if url:
                 probes.append(url)
-    if boards.get("google") is not None and "google" in boards:
-        # Google Careers is queried by title keyword rather than by board.
-        probes.append(probe_url_for("google", ""))
     for url in probes:
         host = urlparse(url).netloc
         if host in seen:
@@ -5458,39 +4250,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma separated sites: greenhouse,lever,ashby,workday,"
         "smartrecruiters,workable,recruitee,teamtailor,breezy,jibe,"
         "jobfound,remotive,remoteok,arbeitnow,weworkremotely,himalayas,"
-        "internshala,instahyre,hirist,cutshort,google,google_jobs",
+        "internshala,instahyre,hirist,cutshort",
     )
-    parser.add_argument("--no-discovery", action="store_true", help="Do not run any web search")
+    parser.add_argument(
+        "--no-discovery", action="store_true",
+        help="Deprecated no-op - search discovery has been removed",
+    )
     parser.add_argument(
         "--no-india-only",
         action="store_true",
         help="Keep non-India remote rows (default is India-only output)",
-    )
-    parser.add_argument(
-        "--refresh-search",
-        action="store_true",
-        help="Ignore the cached search results and spend SerpAPI credits",
-    )
-    parser.add_argument("--no-google", action="store_true", help="Skip Google Careers")
-    parser.add_argument(
-        "--no-google-jobs",
-        action="store_true",
-        help="Skip Google's jobs panel (the local google-scraper service)",
-    )
-    parser.add_argument(
-        "--google-jobs-url",
-        help="Base URL of the google-scraper service (default: http://127.0.0.1:8000)",
-    )
-    parser.add_argument(
-        "--google-jobs-mode",
-        choices=("browser", "service"),
-        help="browser = render the jobs panel locally (default); "
-        "service = use the local google-scraper /jobs API",
-    )
-    parser.add_argument(
-        "--no-google-jobs-cache",
-        action="store_true",
-        help="Re-render every Google jobs query instead of replaying <12h old results",
     )
     parser.add_argument("--max-boards", type=int, help="Max boards per site")
     parser.add_argument("--delay", type=float, help="Seconds between HTTP requests")
@@ -5598,45 +4367,20 @@ def main(argv: list[str] | None = None) -> int:
     console.print()
 
     client = Client(cfg)
-    budget = SerpApiBudget(
-        cfg.serpapi_usage_file, cfg.serpapi_weekly_limit, cfg.serpapi_max_searches
-    )
-    cache = SearchCache(cfg.search_cache_file, cfg.search_cache_hours)
 
-    # 1. Board discovery -----------------------------------------------------
-    discovered: dict[str, list[str]] = {site: [] for site in cfg.sites}
+    # 1. Board list ----------------------------------------------------------
+    # Boards come from the curated seed packs and the on-disk cache.  No
+    # web-search discovery step is needed.
     notes: list[str] = []
-    board_sites = any(site in cfg.sites for site in BOARD_SITES)
-    if cfg.search_provider != "none" and board_sites:
-        console.rule("[1/4] Discovering boards via search")
-        discovered, notes = discover_boards(client, cfg, budget, cache)
-        for site, boards in discovered.items():
-            console.print(f"    {site:11} {len(boards)} boards discovered")
-        if cfg.serpapi_key:
-            console.print(
-                f"    [yellow]SerpAPI:[/yellow] {budget.spent_this_run} search(es) used this run, "
-                f"{budget.remaining_week()}/{cfg.serpapi_weekly_limit} left this week, "
-                f"{cache.hits} served from cache"
-            )
-            budget.save()
-            cache.save()
-    elif cfg.search_provider != "none":
-        console.rule("[1/4] Discovery skipped - no board sites enabled")
-        notes.append("Search discovery skipped (no board sites enabled).")
-    else:
-        console.rule("[1/4] Discovery disabled - using cached board list only")
-        notes.append("Search discovery disabled.")
+    console.rule("[1/4] Loading cached board list")
 
-    # 2. Board list ----------------------------------------------------------
+    # Load / merge the board cache ------------------------------------------
     boards = load_boards_file(cfg.boards_file, cfg)
     for site in cfg.sites:
         boards.setdefault(site, [])
-        # Discovered boards first (they are current), then the seed list and
-        # the accumulated cache fill the remaining budget.
-        merged = list(dict.fromkeys(discovered.get(site, []) + boards[site]))
-        # The cache keeps every board it has ever seen so the pool grows over
-        # time; the per-site cap only limits what this run actually scrapes.
-        boards[site] = merged
+        # Seed boards first, then the accumulated cache fills the remaining
+        # budget.
+        boards[site] = list(dict.fromkeys(boards[site]))
     if cfg.persist_boards:
         save_boards_file(cfg.boards_file, boards)
         console.print(
@@ -5647,7 +4391,7 @@ def main(argv: list[str] | None = None) -> int:
     # If a board has been scanned in the past 3 runs, skip it for at least the
     # next 2 runs (cool-down). We look back through run history.
     def _should_skip_board(site: str, board: str, hist: RunHistory) -> bool:
-        if site in ("google", "google_jobs") or site in FEED_SOURCES:
+        if site in FEED_SOURCES:
             # Query/feed sources have no board identity to cool down, and their
             # content is fresh every run.
             return False
@@ -5675,9 +4419,6 @@ def main(argv: list[str] | None = None) -> int:
 
     scrape_lists = {}
     for site in cfg.sites:
-        if site in ("google", "google_jobs"):
-            scrape_lists[site] = boards.get(site, [])[: cfg.max_boards_per_site]
-            continue
         candidates = boards.get(site, [])
         filtered = []
         for board in candidates:
@@ -5714,26 +4455,7 @@ def main(argv: list[str] | None = None) -> int:
     total_units = sum(
         len(scrape_lists.get(site, []))
         for site in cfg.sites
-        if site not in ("google", "google_jobs")
     )
-    google_queries = 0
-    if cfg.google_careers and "google" in cfg.sites:
-        careers_terms = list(cfg.titles) or [cfg.google_query]
-        if cfg.google_query and cfg.google_query not in careers_terms:
-            careers_terms.append(cfg.google_query)
-        google_queries = len(
-            capped_queries(careers_terms, cfg.max_google_careers_queries)
-        )
-    total_units += google_queries
-    google_jobs_queries = (
-        len(capped_queries(
-            list(cfg.google_jobs_queries) or list(cfg.titles),
-            cfg.max_google_jobs_queries,
-        ))
-        if (cfg.google_jobs and "google_jobs" in cfg.sites)
-        else 0
-    )
-    total_units += google_jobs_queries
 
     estimator = RunEstimator(history.runs, total_units)
     if estimator.samples_used:
@@ -5765,42 +4487,15 @@ def main(argv: list[str] | None = None) -> int:
         board_tasks = [
             (site, board)
             for site in cfg.sites
-            if site not in ("google", "google_jobs")
             for board in scrape_lists.get(site, [])
         ]
         collected_by_site: dict[str, list[Job]] = {
-            site: [] for site in cfg.sites if site not in ("google", "google_jobs")
+            site: [] for site in cfg.sites
         }
         # Jobs returned per (site, board).  Only boards that actually yielded a
         # row are allowed to close missing jobs in the state store, so a
         # transient failure never looks like "every job was removed".
         board_yield: dict[tuple[str, str], int] = {}
-        # Google Jobs launches its own browser batch and is the slowest source,
-        # so it starts before the board loop and is collected afterwards: the
-        # two overlap instead of running back to back.
-        google_jobs_pool: ThreadPoolExecutor | None = None
-        google_jobs_future: Any = None
-        if cfg.google_jobs and "google_jobs" in cfg.sites:
-            progress.console.print(
-                f"    [dim]google_jobs  google jobs panel ({cfg.google_jobs_mode})[/dim]"
-            )
-
-            def on_google_jobs_query() -> None:
-                nonlocal board_count
-                board_count += 1
-                estimator.advance()
-                progress.advance(task)
-
-            notify = lambda message: progress.console.print(message, markup=False)
-            google_jobs_pool = ThreadPoolExecutor(max_workers=1)
-            if cfg.google_jobs_mode == "service":
-                google_jobs_future = google_jobs_pool.submit(
-                    fetch_google_jobs, client, cfg, on_google_jobs_query, notify
-                )
-            else:
-                google_jobs_future = google_jobs_pool.submit(
-                    fetch_google_jobs_browser, cfg, on_google_jobs_query, notify
-                )
         if board_tasks:
             with ThreadPoolExecutor(
                 max_workers=max(1, min(cfg.workers, len(board_tasks)))
@@ -5826,28 +4521,7 @@ def main(argv: list[str] | None = None) -> int:
                     progress.advance(task)
         fetched_by_site.update(collected_by_site)
 
-        if cfg.google_careers and "google" in cfg.sites:
-            progress.console.print("    [dim]google       google careers[/dim]")
 
-            def on_google_query() -> None:
-                nonlocal board_count
-                board_count += 1
-                estimator.advance()
-                progress.advance(task)
-
-            fetched_by_site["google"] = fetch_google_careers(client, cfg, on_google_query)
-
-        if cfg.google_jobs and "google_jobs" in cfg.sites:
-            try:
-                fetched_by_site["google_jobs"] = google_jobs_future.result()
-            except Exception as exc:  # noqa: BLE001
-                progress.console.print(
-                    f"    [red]google_jobs[/red]: {exc}", markup=True
-                )
-                fetched_by_site["google_jobs"] = []
-            finally:
-                if google_jobs_pool is not None:
-                    google_jobs_pool.shutdown(wait=True)
 
     per_site: dict[str, list[Job]] = {}
     stats_by_site: dict[str, dict[str, int]] = {}
@@ -5957,15 +4631,9 @@ def main(argv: list[str] | None = None) -> int:
         ("Location keywords", ", ".join(cfg.locations)),
         ("Require location match", str(cfg.require_location_match)),
         ("India only", str(cfg.india_only)),
-        ("Search provider", cfg.search_provider),
-        ("SerpAPI key present", str(bool(cfg.serpapi_key))),
-        ("SerpAPI searches this run", str(budget.spent_this_run)),
-        ("SerpAPI searches this week", f"{budget.used_this_week}/{cfg.serpapi_weekly_limit}"),
-        ("SerpAPI cache hits this run", str(cache.hits)),
         ("HTTP requests made", str(client.request_count)),
         ("Boards scraped", str(board_count)),
         ("Boards file", str(cfg.boards_file.resolve())),
-        ("Search cache file", str(cfg.search_cache_file.resolve())),
         ("Run history file", str(cfg.run_history_file.resolve())),
         ("Apply list", str(apply_list_path.resolve())),
         (
@@ -5977,13 +4645,6 @@ def main(argv: list[str] | None = None) -> int:
         ("Validation report", str(validation_path.resolve())),
         ("Validation status", validation.status),
         ("Freshness window - boards (days)", str(cfg.max_age_days)),
-        ("Freshness window - Google Jobs (days)", str(cfg.google_jobs_max_age_days)),
-        ("Search time filter", cfg.search_time_filter or "(none)"),
-        ("Google Jobs", "enabled" if (cfg.google_jobs and "google_jobs" in cfg.sites) else "disabled"),
-        ("Google Jobs mode", cfg.google_jobs_mode),
-        ("Google Jobs service", cfg.google_jobs_url),
-        ("Google Jobs location", cfg.google_jobs_location),
-        ("Google Jobs queries", str(google_jobs_queries)),
         ("Raw cache hits", str(client.raw_cache.hits)),
         ("Raw cache stores", str(client.raw_cache.stores)),
         ("Raw cache directory", str(cfg.raw_cache_dir.resolve())),
@@ -6050,9 +4711,7 @@ def main(argv: list[str] | None = None) -> int:
         },
         "sites": list(cfg.sites),
         "boards_scanned": {
-            site: list(scrape_lists.get(site, []))
-            for site in cfg.sites
-            if site not in ("google", "google_jobs")
+            site: list(scrape_lists.get(site, [])) for site in cfg.sites
         },
     })
 
@@ -6120,8 +4779,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     console.print(f"    Apply list: {apply_list_path}")
     console.print(
-        f"    India/remote dump (boards {cfg.max_age_days}d / google_jobs "
-        f"{cfg.google_jobs_max_age_days}d): {wide_path} ({len(wide_rows)} rows)"
+        f"    India/remote dump ({cfg.max_age_days}d): {wide_path} "
+        f"({len(wide_rows)} rows)"
     )
     console.print(f"    Validation: {validation.status}  ->  {validation_path}")
     for name, level, detail in validation.checks:

@@ -79,7 +79,7 @@ class RequiredYearsTests(unittest.TestCase):
         self.assertEqual(main.required_years("2 to 5 years of experience"), 5)
 
     def test_concatenated_snippet_fields(self):
-        # The Google Jobs panel glues fields together with no separators.
+        # Some feeds glue fields together with no separators.
         text = "Deep Learning EngineerExperience- 2-3 YearsLocation - Noida"
         self.assertEqual(main.required_years(text), 3)
 
@@ -243,30 +243,6 @@ class FreshnessTests(unittest.TestCase):
         kept, stats = main.enrich_and_filter([make_job(title="Warehouse Supervisor")], self.cfg)
         self.assertEqual(len(kept), 0)
         self.assertEqual(stats["no_title_match"], 1)
-
-    def test_google_jobs_use_their_own_window(self):
-        self.cfg.google_jobs_max_age_days = 5
-        job = self.job_posted_days_ago(6)
-        job.site = "google_jobs"
-        kept, stats = main.enrich_and_filter([job], self.cfg)
-        self.assertEqual(len(kept), 0)
-        self.assertEqual(stats["too_old"], 1)
-
-    def test_undated_google_jobs_row_is_dropped_unless_it_is_brand_new(self):
-        undated = make_job(site="google_jobs", posted_at_utc="", posted_date="")
-        kept, stats = main.enrich_and_filter([undated], self.cfg)
-        self.assertEqual(kept, [])
-        self.assertEqual(stats["too_old"], 1)
-
-        just_posted = make_job(
-            site="google_jobs",
-            posted_at_utc="",
-            posted_date="",
-            source_posted_text="Just posted",
-        )
-        kept, stats = main.enrich_and_filter([just_posted], self.cfg)
-        self.assertEqual(len(kept), 1)
-        self.assertEqual(stats["too_old"], 0)
 
     def test_boards_keep_the_wider_window(self):
         self.cfg.max_age_days = 14
@@ -433,17 +409,6 @@ class ValidationTests(unittest.TestCase):
         report = main.validate_jobs([make_job()], self.cfg)
         self.assertEqual(report.status, "PASS")
 
-    def test_google_jobs_apply_url_must_not_be_a_google_panel(self):
-        job = make_job(
-            site="google_jobs",
-            apply_url="https://www.google.com/search?ibp=htl;jobs&htidocid=abc",
-        )
-        report = main.validate_jobs([job], self.cfg)
-        self.assertEqual(report.status, "FAIL")
-        self.assertTrue(
-            any(name == "Google Jobs apply links" for name, _, _ in report.checks)
-        )
-
     def test_empty_result_is_reported(self):
         report = main.validate_jobs([], self.cfg, scraped=100)
         self.assertEqual(report.status, "FAIL")
@@ -554,183 +519,13 @@ class AggregatorTests(unittest.TestCase):
         self.assertIn("acme", boards["lever"])
 
     def test_aggregator_board_url_is_not_adopted(self):
-        # Discovery goes through board_key_from_url; the key it produces must
-        # still be recognised, so the blocklist is applied at the call sites.
+        # board_key_from_url must still recognise the key so the blocklist
+        # is applied at the call sites.
         self.assertEqual(
             main.board_key_from_url("https://jobs.lever.co/jobgether"),
             ("lever", "jobgether"),
         )
         self.assertIn(("lever", "jobgether"), main.AGGREGATOR_BOARDS)
-
-
-class GoogleJobsTests(unittest.TestCase):
-    def make_item(self, **kwargs):
-        base = {
-            "id": "abc123",
-            "title": "AI Engineer",
-            "company": "Acme",
-            "location": "Bengaluru, Karnataka",
-            "via": "via LinkedIn",
-            "link": "https://www.google.com/search?htidocid=abc123",
-            "posted": "3 days ago",
-            "description": "Build models.",
-            "highlights": ["Python", "PyTorch"],
-            "apply_links": [
-                {"title": "LinkedIn", "link": "https://www.linkedin.com/jobs/view/1"},
-                {"title": "Acme careers", "link": "https://acme.com/careers/1"},
-            ],
-        }
-        base.update(kwargs)
-        return base
-
-    def test_prefers_employer_link_over_aggregator(self):
-        job = main.google_jobs_result_to_job(self.make_item(), "u", main.now_utc())
-        self.assertEqual(job.apply_url, "https://acme.com/careers/1")
-
-    def test_skips_unresolved_goto_links(self):
-        item = self.make_item(
-            apply_links=[
-                {"title": "Acme", "link": "https://www.google.com/goto?url=x"},
-                {"title": "Acme", "link": "https://acme.com/careers/2"},
-            ]
-        )
-        job = main.google_jobs_result_to_job(item, "u", main.now_utc())
-        self.assertEqual(job.apply_url, "https://acme.com/careers/2")
-
-    def test_never_falls_back_to_the_google_panel(self):
-        job = main.google_jobs_result_to_job(
-            self.make_item(apply_links=[]), "u", main.now_utc()
-        )
-        self.assertEqual(job.apply_url, "")
-
-    def test_unresolved_goto_links_never_become_the_apply_url(self):
-        item = self.make_item(
-            apply_links=[
-                {"title": "Acme", "link": "https://www.google.com/goto?url=x"},
-                {"title": "Acme", "link": "https://www.google.com/search?ibp=htl;jobs"},
-            ]
-        )
-        job = main.google_jobs_result_to_job(item, "u", main.now_utc())
-        self.assertEqual(job.apply_url, "")
-
-    def test_google_panel_url_detection(self):
-        panels = [
-            "https://www.google.com/search?ibp=htl;jobs&htidocid=abc",
-            "https://www.google.com/goto?url=abc",
-            "https://google.co.in/url?q=https://acme.com",
-        ]
-        for url in panels:
-            with self.subTest(url=url):
-                self.assertTrue(main.is_google_jobs_panel_url(url))
-        for url in ("https://acme.com/careers/1", "https://www.linkedin.com/jobs/1"):
-            with self.subTest(url=url):
-                self.assertFalse(main.is_google_jobs_panel_url(url))
-                self.assertFalse(main.is_google_url(url))
-
-    def test_aggregator_is_used_when_it_is_all_there_is(self):
-        job = main.google_jobs_result_to_job(
-            self.make_item(apply_links=[{"link": "https://www.naukri.com/job/9"}]),
-            "u",
-            main.now_utc(),
-        )
-        self.assertEqual(job.apply_url, "https://www.naukri.com/job/9")
-
-    def test_relative_post_becomes_a_real_date(self):
-        retrieved = main.now_utc()
-        job = main.google_jobs_result_to_job(self.make_item(), "u", retrieved)
-        self.assertEqual(job.posted_date, (retrieved - timedelta(days=3)).date().isoformat())
-        self.assertEqual(job.source_posted_text, "3 days ago")
-
-    def test_just_posted_stays_undated(self):
-        job = main.google_jobs_result_to_job(
-            self.make_item(posted="Just posted"), "u", main.now_utc()
-        )
-        self.assertEqual(job.posted_at_utc, "")
-        self.assertEqual(job.posted_date, "")
-
-    def test_country_hint(self):
-        self.assertEqual(main.google_jobs_country_hint("Bengaluru, Karnataka"), "India")
-        self.assertEqual(main.google_jobs_country_hint("Remote"), "India")
-        self.assertEqual(main.google_jobs_country_hint("Remote - United States"), "")
-        self.assertEqual(main.google_jobs_country_hint("Bengaluru", "via Acme USA"), "")
-
-    def test_highlights_are_appended_to_the_description(self):
-        job = main.google_jobs_result_to_job(self.make_item(), "u", main.now_utc())
-        self.assertIn("Build models.", job.description)
-        self.assertIn("- Python", job.description)
-        self.assertIn("- PyTorch", job.description)
-
-    def test_rows_without_a_title_or_link_are_rejected(self):
-        self.assertIsNone(
-            main.google_jobs_result_to_job(self.make_item(title=""), "u", main.now_utc())
-        )
-        self.assertIsNone(
-            main.google_jobs_result_to_job(self.make_item(link=""), "u", main.now_utc())
-        )
-
-
-class GoogleJobsFetchTests(unittest.TestCase):
-    class FakeResponse:
-        def __init__(self, payload):
-            self.payload = payload
-
-        def json(self):
-            return self.payload
-
-    class FakeClient:
-        def __init__(self, payload):
-            self.payload = payload
-            self.requests = []
-
-        def get(self, url, **kwargs):
-            self.requests.append((url, kwargs))
-            return GoogleJobsFetchTests.FakeResponse(self.payload)
-
-    def test_a_stopped_service_is_skipped_without_crashing(self):
-        client = self.FakeClient({"jobs": []})
-        cfg = main.Config()
-        original = main.service_available
-        main.service_available = lambda *a, **k: False
-        try:
-            jobs = main.fetch_google_jobs(client, cfg)
-        finally:
-            main.service_available = original
-        self.assertEqual(jobs, [])
-        self.assertEqual(client.requests, [])
-
-    def test_overlapping_queries_are_deduped(self):
-        item = GoogleJobsTests().make_item()
-        client = self.FakeClient({"files": [], "jobs": [item], "count": 1})
-        cfg = main.Config()
-        cfg.google_jobs_queries = ["AI Engineer", "Machine Learning Engineer"]
-        original = main.service_available
-        main.service_available = lambda *a, **k: True
-        try:
-            jobs = main.fetch_google_jobs(client, cfg)
-        finally:
-            main.service_available = original
-        self.assertEqual(len(jobs), 1)
-        self.assertEqual(len(client.requests), 2)
-        self.assertIn("country=IN", client.requests[0][0])
-        self.assertIn("location=India", client.requests[0][0])
-        self.assertEqual(client.requests[0][1]["timeout"], cfg.google_jobs_timeout)
-
-    def test_missing_browser_helper_is_skipped(self):
-        cfg = main.Config()
-        cfg.google_jobs_cache = False
-        cfg.google_jobs_python = str(Path(tempfile.gettempdir()) / "no-such-python.exe")
-        self.assertIsNone(main.google_jobs_helper_paths(cfg))
-        self.assertEqual(main.fetch_google_jobs_browser(cfg), [])
-
-    def test_browser_cache_roundtrip(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg = main.Config()
-            cfg.google_jobs_cache_dir = Path(tmp)
-            self.assertIsNone(main.read_google_jobs_cache(cfg, "AI Engineer"))
-            items = [{"title": "AI Engineer"}]
-            main.write_google_jobs_cache(cfg, "AI Engineer", items)
-            self.assertEqual(main.read_google_jobs_cache(cfg, "AI Engineer"), items)
-            self.assertIsNone(main.read_google_jobs_cache(cfg, "Data Analyst"))
 
 
 class GoogleFormTests(unittest.TestCase):
@@ -782,35 +577,6 @@ class GoogleFormTests(unittest.TestCase):
     def test_no_form_returns_empty(self):
         self.assertEqual(main.extract_google_form_url(None), "")
         self.assertEqual(main.extract_google_form_url("no links here"), "")
-
-    def test_pick_apply_url_prefers_employer_then_form_then_aggregator(self):
-        employer = {"title": "Careers", "link": "https://acme.com/careers/1"}
-        form = {"title": "Form", "link": "https://forms.gle/abc"}
-        repost = {"title": "LinkedIn", "link": "https://www.linkedin.com/jobs/1"}
-        self.assertEqual(
-            main.pick_apply_url([repost, form, employer]),
-            "https://acme.com/careers/1",
-        )
-        self.assertEqual(main.pick_apply_url([repost, form]), "https://forms.gle/abc")
-        self.assertEqual(main.pick_apply_url([repost]), "https://www.linkedin.com/jobs/1")
-        # A Google panel URL is never an apply link.
-        self.assertEqual(
-            main.pick_apply_url([{"link": "https://www.google.com/goto?url=x"}]), ""
-        )
-
-    def test_google_jobs_row_uses_form_when_nothing_else_exists(self):
-        item = {
-            "id": "form1",
-            "title": "AI Engineer",
-            "company": "Acme",
-            "location": "Bengaluru, India",
-            "link": "https://www.google.com/search?htidocid=form1",
-            "description": "Apply: https://forms.gle/abc123",
-            "apply_links": [],
-        }
-        job = main.google_jobs_result_to_job(item, "u", main.now_utc())
-        self.assertEqual(job.form_url, "https://forms.gle/abc123")
-        self.assertEqual(job.apply_url, "https://forms.gle/abc123")
 
     def test_detect_form_url_fills_a_blank_apply_link(self):
         job = make_job(

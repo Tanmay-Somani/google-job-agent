@@ -36,8 +36,8 @@ def job_fingerprint(
 ) -> str:
     """Stable identity for a posting: the source site plus its own job id.
 
-    A board occasionally omits the id (Google Jobs synthesises one), so the
-    apply/job URL and finally title+company are used as fallbacks.  The raw
+    A board occasionally omits the id, so the apply/job URL and finally
+    title+company are used as fallbacks.  The raw
     ``site + id`` pair is hashed to keep the table compact and index friendly.
     """
     site = (site or "").strip().lower()
