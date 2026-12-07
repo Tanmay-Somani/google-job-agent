@@ -79,6 +79,7 @@ prints the active matrix at the start of every run.
 
 ```
 main.py            the scraper
+scoring.py         0-100 job fit score (skills, level, date penalty, India city, apply link)
 README.md          this file
 TODO.md            what is done and what is next
 requirements.txt
@@ -94,6 +95,7 @@ data/              state the script reads and writes (safe to delete, it rebuild
   boards.csv          cached job board list (readable export of the board registry)
   seeds/*.csv         seed board packs, merged with boards.csv on every run
   state.db            board registry, HTTP cache and seen-jobs history (see Delta below)
+  quarantine/         dead boards removed during an audit (not scraped, kept for restore)
   run_history.json    durations of previous runs (used for the ETA estimate)
   raw_cache/          raw board responses, replayed for 24h (see below)
 
@@ -121,6 +123,8 @@ out/results/       the results
   jobs.xlsx          Run Info + Summary + one sheet per site + All Jobs + New This Run
   new_jobs-<YYYYMMDD-HHMMSS>.csv        only the rows not seen in the previous run
   apply_list-<YYYYMMDD-HHMMSS>.csv     compact apply-first list (only rows with an apply link)
+  top10_today.csv                       the 10 highest-scoring apply-ready jobs, refreshed each run
+  board_health.csv                      only with --check-boards: SITE / BOARD / STATUS / ERROR
   validation_report.txt  pass / warn / fail checks on the rows that were written
 ```
 
@@ -257,6 +261,30 @@ the row has no other link.
 For every board found, the script pulls the **entire** board and filters
 locally.
 
+### Board health (dead boards are not retried)
+
+Every fetch records its outcome in `data/state.db`:
+
+- a `404` disables the board immediately;
+- other failures (timeouts, `5xx`, blocked hosts) back off for 1h, 6h, 24h,
+  72h, then 168h, and disable the board after 6 failures;
+- a success clears the failure count.
+
+Board selection reads this health first, so a dead slug is attempted **once**
+instead of on every run. Seed packs and `boards.csv` are re-read with
+`reenable=False`, so mentioning a disabled board again does not resurrect it.
+
+`python main.py --check-boards` probes the whole cache in one pass (using the
+same method each adapter uses, including Workday's `POST`), writes
+`out/results/board_health.csv`, disables the dead boards, and exits without
+scraping or writing jobs. Use it after editing the seed packs, or when you want
+a fresh audit.
+
+The 120 dead slugs found in the December 2026 audit were removed from the seed
+packs and `boards.csv`; they are preserved in
+`data/quarantine/dead_boards_<date>.csv` so they can be restored if a company
+reopens its board.
+
 ## Install
 
 ```bash
@@ -317,6 +345,7 @@ API key is required.
 
 ```bash
 python main.py                    # full run - this is the normal workflow
+python main.py --check-boards     # probe every board once, update health, exit
 python main.py --quick            # fast smoke test (3 boards per site)
 python main.py --no-raw-cache     # re-fetch every board instead of replaying the cache
 python main.py --no-robots-check  # skip the advisory robots.txt check
@@ -423,17 +452,29 @@ out/results/
   hirist.csv         Hirist keyword listings (India only)
   cutshort.csv       Cutshort category listings (India only)
   jobfound.csv       jobfound.org's aggregated feed
+  board_health.csv   only with --check-boards: one row per board (SITE / BOARD / STATUS / ERROR)
   jobs.xlsx          Run Info + Summary + one sheet per site + All Jobs + New This Run
   new_jobs-<YYYYMMDD-HHMMSS>.csv  only the rows not seen in the previous run
-  apply_list-<YYYYMMDD-HHMMSS>.csv  POSTED / ROLE / COMPANY / LEVEL / CITY / APPLY URL / GOOGLE FORM, newest first (one file per run)
+  apply_list-<YYYYMMDD-HHMMSS>.csv  POSTED / ROLE / COMPANY / SCORE / LEVEL / CITY / APPLY URL / GOOGLE FORM, highest score first (one file per run)
+  top10_today.csv  the same apply-list columns, limited to the 10 best-scoring jobs (overwritten each run)
   india_remote_all.csv  entry-level India / remote-India postings the title filter
-                     rejected, same 23 columns as the site CSVs
+                     rejected, same 24 columns as the site CSVs
   validation_report.txt  the checks listed above
 ```
 
 `apply_list-<YYYYMMDD-HHMMSS>.csv` is the file to work from: one line per role,
-newest first, and every row has a working apply link. A new timestamped file is
-written each run, so earlier runs are never overwritten.
+highest score first, and every row has a working apply link. A new timestamped
+file is written each run, so earlier runs are never overwritten.
+`top10_today.csv` is the same list cut to the 10 best-scoring rows and
+overwritten on every run.
+
+Scores come from `scoring.py`: 40 points for skill-term matches, 20 for
+entry-level fit, 15 for an India / preferred-city location and 10 for having a
+Google Form or direct apply link. Then **10 points are subtracted for every
+calendar day older than today** (a posting from yesterday is 10 points lower
+than the same posting today). Jobs without a date are treated as one day old.
+Missing fields score zero for that component; the result is always 0-100. The
+starting weights are hard-coded in `DEFAULT_WEIGHTS` for now.
 
 `india_remote_all.csv` is the overflow pile. The strict filters leave only a
 handful of roles, so entry-level postings in India (or remote and naming India)
@@ -453,6 +494,7 @@ count as remote.
 | `COUNTRY` | Parsed country. |
 | `CITY` | Parsed city. |
 | `COMPANY` | Employer name. |
+| `SCORE` | 0-100 fit score from `scoring.py`; site CSVs, the workbook and the apply lists are sorted by it. |
 | `LOCATION (RAW)` | Location string exactly as the source returned it. |
 | `EMPLOYMENT TYPE` | Full-time / Internship / etc. |
 | `POSTED AT (UTC)` | Exact posting timestamp in ISO-8601 (`2026-10-12T14:31:52Z`). |

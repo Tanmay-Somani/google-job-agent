@@ -70,6 +70,7 @@ from rich.table import Table
 from urllib3.util.retry import Retry
 
 from cache_db import JobSyncResult, StateStore, job_fingerprint
+from scoring import DEFAULT_WEIGHTS, score_job
 
 VERSION = "1.3.1"
 
@@ -91,7 +92,7 @@ SEED_BOARDS: dict[str, list[str]] = {
     "greenhouse": [
         "scaleai", "groww", "slice", "tcs", "togetherai", "pine", "descript",
         "assemblyai", "sumologic", "netlify", "databricks", "anthropic",
-        "cloudflare", "datadog", "okta", "mongodb", "elastic", "braze", "xai",
+        "cloudflare", "datadog", "okta", "mongodb", "elastic", "braze",
         "samsara", "roblox", "brex", "gitlab", "fivetran", "pinterest",
         "reddit", "epicgames", "figma", "twilio", "netskope", "asana", "gusto",
         "vercel", "cresta", "newrelic", "pagerduty", "fastly", "mixpanel",
@@ -566,6 +567,7 @@ INDIA_CITY_NAMES = {
 CSV_COLUMNS = [
     "JOB POSITION",
     "COMPANY",
+    "SCORE",
     "APPLY URL",
     "GOOGLE FORM",
     "LEVEL OF ENTRY",
@@ -1181,6 +1183,47 @@ class Client:
         self._host_locks: dict[str, threading.Lock] = {}
         self._host_last: dict[str, float] = {}
         self.request_count = 0
+        # Per-board HTTP outcome for the fetch that is currently running in this
+        # thread.  Fetchers swallow their exceptions and return [], so this is
+        # how the scrape loop tells "alive board with no matches" (ok) apart
+        # from "404 / timeout / blocked" (failed) when it updates health.
+        self._board_ctx = threading.local()
+        self.board_outcomes: dict[tuple[str, str], list[Any]] = {}
+        self._outcomes_lock = threading.Lock()
+
+    # -- board health bookkeeping ----------------------------------------- #
+    def begin_board(self, site: str, board: str) -> None:
+        """Tag the current worker thread with the board it is fetching."""
+        self._board_ctx.site = site
+        self._board_ctx.board = board
+
+    def note_board_result(self, ok: bool, error: str = "") -> None:
+        """Record one HTTP result for the board tagged on this thread."""
+        site = getattr(self._board_ctx, "site", None)
+        board = getattr(self._board_ctx, "board", None)
+        if not site or not board:
+            return
+        with self._outcomes_lock:
+            record = self.board_outcomes.setdefault((site, board), [0, 0, ""])
+            if ok:
+                record[0] += 1
+            else:
+                record[1] += 1
+                record[2] = error
+
+    def board_outcome(self, site: str, board: str) -> tuple[bool, str]:
+        """``(failed, error)`` for a board.
+
+        A board only counts as failed when every request it made failed.  One
+        good request is enough to keep it enabled, so a single flaky keyword
+        inside Workday cannot disable the whole tenant.
+        """
+        with self._outcomes_lock:
+            record = self.board_outcomes.get((site, board))
+            if not record:
+                return False, ""
+            ok_count, fail_count, error = record
+            return (ok_count == 0 and fail_count > 0), error
 
     def _make_session(self) -> requests.Session:
         retry = Retry(
@@ -1256,8 +1299,14 @@ class Client:
         proxies = self._proxies()
         if proxies:
             kwargs.setdefault("proxies", proxies)
-        response = self.session.get(url, **kwargs)
-        response.raise_for_status()
+        try:
+            response = self.session.get(url, **kwargs)
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", "")
+            self.note_board_result(False, f"{status} {exc}".strip())
+            raise
+        self.note_board_result(True)
         return response
 
     def get_text(self, url: str) -> str:
@@ -1272,8 +1321,14 @@ class Client:
         proxies = self._proxies()
         if proxies:
             kwargs["proxies"] = proxies
-        response = self.session.post(url, **kwargs)
-        response.raise_for_status()
+        try:
+            response = self.session.post(url, **kwargs)
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", "")
+            self.note_board_result(False, f"{status} {exc}".strip())
+            raise
+        self.note_board_result(True)
         return response.json()
 
     # -- cached variants -------------------------------------------------- #
@@ -1339,8 +1394,10 @@ class Job:
     # True when this fingerprint was not present in the previous run's store.
     is_new: bool = False
     fingerprint: str = ""
+    # 0-100 fit score computed by scoring.py.
+    score: float = 0.0
 
-    def as_row(self) -> dict[str, str]:
+    def as_row(self) -> dict[str, Any]:
         return {
             "SITE": self.site,
             "JOB POSITION": self.title,
@@ -1348,6 +1405,7 @@ class Job:
             "COUNTRY": self.country,
             "CITY": self.city,
             "COMPANY": self.company,
+            "SCORE": self.score,
             "LOCATION (RAW)": self.location_raw,
             "EMPLOYMENT TYPE": self.employment_type,
             "POSTED AT (UTC)": self.posted_at_utc,
@@ -3634,6 +3692,18 @@ def build_india_remote_dump(
     return unique
 
 
+def score_and_sort(
+    jobs: list[Job], weights: dict[str, Any] | None = None
+) -> list[Job]:
+    """Score every job 0-100 and sort highest first; newest wins ties."""
+    weights = weights or DEFAULT_WEIGHTS
+    for job in jobs:
+        job.score = score_job(job, weights)
+    jobs.sort(key=lambda job: job.posted_date or "", reverse=True)
+    jobs.sort(key=lambda job: job.score, reverse=True)
+    return jobs
+
+
 # --------------------------------------------------------------------------- #
 # Writers
 # --------------------------------------------------------------------------- #
@@ -3651,13 +3721,17 @@ APPLY_LIST_COLUMNS = [
     "POSTED",
     "ROLE",
     "COMPANY",
+    "SCORE",
     "LEVEL",
     "CITY",
     "APPLY URL",
     "GOOGLE FORM",
 ]
 
-def write_apply_list(path: Path, jobs: list[Job]) -> Path:
+
+def write_apply_list(
+    path: Path, jobs: list[Job], limit: int | None = None
+) -> Path:
     """Write a compact, apply-first list of every job with an apply link."""
     rows = [
         job
@@ -3665,6 +3739,9 @@ def write_apply_list(path: Path, jobs: list[Job]) -> Path:
         if (job.apply_url or "").strip() or (job.form_url or "").strip()
     ]
     rows.sort(key=lambda job: job.posted_date or "", reverse=True)
+    rows.sort(key=lambda job: job.score, reverse=True)
+    if limit is not None:
+        rows = rows[:limit]
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8-sig", newline="") as handle:
         writer = csv.writer(handle)
@@ -3674,6 +3751,7 @@ def write_apply_list(path: Path, jobs: list[Job]) -> Path:
                 job.posted_date,
                 job.title,
                 job.company,
+                job.score,
                 job.level,
                 job.city,
                 job.apply_url,
@@ -3873,7 +3951,75 @@ def probe_url_for(site: str, board: str) -> str:
         return CUTSHORT_LISTING_URL.format(slug="artificial-intelligence-ai-jobs")
     if site == "jobfound":
         return JOBFOUND_FEED_URL
+    if site == "jibe":
+        return f"https://{board}/api/jobs?limit=20&page=1"
     return ""
+
+
+def check_all_boards(
+    client: Client,
+    boards: dict[str, list[str]],
+    out_dir: Path,
+) -> tuple[Path, list[tuple[str, str, str, str]]]:
+    """Probe every registered board once and persist the result as health.
+
+    Uses the request the adapter itself makes (POST for Workday), so a board is
+    only reported dead when its endpoint really rejects it.  ``404`` disables a
+    board immediately and other failures put it on the exponential backoff, so
+    a bad board is not retried on every run.
+    """
+    targets = [
+        (site, board)
+        for site in sorted(boards)
+        if site in BOARD_SITES
+        for board in boards.get(site, [])
+    ]
+
+    def probe(site: str, board: str) -> tuple[str, str, str, str]:
+        client.begin_board(site, board)
+        url = probe_url_for(site, board)
+        if not url:
+            return site, board, "skip", "no probe URL"
+        try:
+            if site == "workday":
+                client.post_json(
+                    url,
+                    {
+                        "appliedFacets": {},
+                        "limit": 20,
+                        "offset": 0,
+                        "searchText": "engineer",
+                    },
+                )
+            else:
+                client.get(url)
+        except Exception as exc:  # noqa: BLE001
+            return site, board, "dead", str(exc)
+        return site, board, "ok", ""
+
+    results: list[tuple[str, str, str, str]] = []
+    workers = max(1, min(client.cfg.workers, len(targets) or 1))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [
+            pool.submit(probe, site, board) for site, board in targets
+        ]
+        for future in as_completed(futures):
+            results.append(future.result())
+
+    for site, board, status, error in results:
+        if client.store is not None and status != "skip":
+            client.store.record_board_result(
+                site, board, ok=status == "ok", jobs=0, error=error
+            )
+
+    path = out_dir / "board_health.csv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["SITE", "BOARD", "STATUS", "ERROR"])
+        for row in sorted(results):
+            writer.writerow(row)
+    return path, results
 
 
 def check_robots(client: Client, boards: dict[str, list[str]]) -> list[tuple[str, str]]:
@@ -4282,6 +4428,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip the advisory robots.txt check",
     )
     parser.add_argument("--quick", action="store_true", help="Fast smoke test")
+    parser.add_argument(
+        "--check-boards",
+        action="store_true",
+        help=(
+            "Probe every cached board once, update board health in state.db, "
+            "write out/results/board_health.csv, then exit"
+        ),
+    )
     return parser
 
 
@@ -4388,6 +4542,47 @@ def main(argv: list[str] | None = None) -> int:
             f"({sum(len(v) for v in boards.values())} boards)"
         )
 
+    # Keep the health registry in sync with what the files say.  reenable=False
+    # is deliberate: a board that health disabled must stay disabled even though
+    # the seed packs and boards.csv mention it again on every run.
+    if client.store is not None:
+        client.store.upsert_boards(
+            {s: bs for s, bs in boards.items() if s in BOARD_SITES},
+            source="seed",
+            reenable=False,
+        )
+
+    if getattr(args, "check_boards", False):
+        console.rule("[1/1] Checking every cached board")
+        report_path, probe_results = check_all_boards(client, boards, cfg.out_dir)
+        counts: dict[str, int] = {}
+        dead_by_site: dict[str, list[str]] = {}
+        for site, board, status, _error in probe_results:
+            counts[status] = counts.get(status, 0) + 1
+            if status == "dead":
+                dead_by_site.setdefault(site, []).append(board)
+        console.print(
+            f"    Probed {len(probe_results)} board(s): "
+            f"[green]{counts.get('ok', 0)} ok[/green], "
+            f"[red]{counts.get('dead', 0)} dead[/red], "
+            f"{counts.get('skip', 0)} skipped"
+        )
+        for site in sorted(dead_by_site):
+            console.print(
+                f"    [red]{site}[/red]: {', '.join(sorted(dead_by_site[site]))}"
+            )
+        if client.store is not None:
+            remaining = []
+            for site in cfg.sites:
+                if site in BOARD_SITES:
+                    remaining.extend(client.store.boards_for(site))
+            console.print(
+                f"    Healthy boards left in state.db: {len(remaining)} "
+                f"(dead boards are not retried)"
+            )
+        console.print(f"    Report: {report_path}")
+        return 0
+
     # If a board has been scanned in the past 3 runs, skip it for at least the
     # next 2 runs (cool-down). We look back through run history.
     def _should_skip_board(site: str, board: str, hist: RunHistory) -> bool:
@@ -4418,8 +4613,17 @@ def main(argv: list[str] | None = None) -> int:
         return False
 
     scrape_lists = {}
+    health_skipped = 0
     for site in cfg.sites:
         candidates = boards.get(site, [])
+        if client.store is not None and site in BOARD_SITES:
+            due_board = []
+            for board in candidates:
+                if client.store.is_due(site, board):
+                    due_board.append(board)
+                else:
+                    health_skipped += 1
+            candidates = due_board
         filtered = []
         for board in candidates:
             if _should_skip_board(site, board, history):
@@ -4428,6 +4632,10 @@ def main(argv: list[str] | None = None) -> int:
             if len(filtered) >= cfg.max_boards_per_site:
                 break
         scrape_lists[site] = filtered
+    if health_skipped:
+        console.print(
+            f"    [dim]Skipped {health_skipped} disabled / backing-off board(s)[/dim]"
+        )
 
     # 3. Scrape --------------------------------------------------------------
     fetchers = {
@@ -4497,22 +4705,40 @@ def main(argv: list[str] | None = None) -> int:
         # transient failure never looks like "every job was removed".
         board_yield: dict[tuple[str, str], int] = {}
         if board_tasks:
+            def run_board(site: str, board: str) -> list[Job]:
+                # Tag the worker thread so Client can attribute HTTP results to
+                # this board even though the fetcher swallows its exceptions.
+                client.begin_board(site, board)
+                return fetchers[site](board)
+
             with ThreadPoolExecutor(
                 max_workers=max(1, min(cfg.workers, len(board_tasks)))
             ) as pool:
                 future_to_board = {
-                    pool.submit(fetchers[site], board): (site, board)
+                    pool.submit(run_board, site, board): (site, board)
                     for site, board in board_tasks
                 }
                 for future in as_completed(future_to_board):
                     site, board = future_to_board[future]
                     jobs: list[Job] = []
+                    raised = False
                     try:
                         jobs = future.result()
                         collected_by_site[site].extend(jobs)
                     except Exception as exc:  # noqa: BLE001
+                        raised = True
                         progress.console.print(
                             f"    [red]{site}[/red] {board}: {exc}", markup=True
+                        )
+                    failed, error = client.board_outcome(site, board)
+                    if raised and not failed:
+                        failed, error = True, error or "unhandled fetch error"
+                    if client.store is not None and site in BOARD_SITES:
+                        client.store.record_board_result(
+                            site, board,
+                            ok=not failed,
+                            jobs=len(jobs),
+                            error=error,
                         )
                     board_yield[(site, board)] = len(jobs)
                     progress.console.print(f"    [dim]{site:11}[/dim] {board}")
@@ -4533,6 +4759,7 @@ def main(argv: list[str] | None = None) -> int:
     # Everything India / remote-India that the strict filters threw away, kept
     # as a browsable CSV so a rejected role can still be reconsidered.
     wide_rows = build_india_remote_dump(fetched_by_site, cfg)
+    score_and_sort(wide_rows)
 
     # 4. Write ---------------------------------------------------------------
     console.rule("[3/4] Writing output files")
@@ -4540,13 +4767,14 @@ def main(argv: list[str] | None = None) -> int:
     all_jobs: list[Job] = []
     summary: list[tuple[str, ...]] = []
     for site in sorted(per_site):
-        jobs = sorted(per_site[site], key=lambda j: (j.title.lower(), j.company.lower()))
+        jobs = score_and_sort(per_site[site])
         csv_path = cfg.out_dir / f"{site}.csv"
         write_csv(csv_path, jobs)
         per_site[site] = jobs
         all_jobs.extend(jobs)
         summary.append((site, len(jobs), csv_path.name))
     all_jobs = dedupe(all_jobs)
+    score_and_sort(all_jobs)
 
     # --- Tier 3.1: persistent seen-jobs state + delta ---------------------- #
     # Harvest employer ATS links out of the rows we just scraped, so the next
@@ -4584,6 +4812,7 @@ def main(argv: list[str] | None = None) -> int:
     # Stamp the apply list so each run keeps its own copy instead of overwriting.
     apply_list_name = f"apply_list-{started.strftime('%Y%m%d-%H%M%S')}.csv"
     apply_list_path = write_apply_list(cfg.out_dir / apply_list_name, all_jobs)
+    top10_path = write_apply_list(cfg.out_dir / "top10_today.csv", all_jobs, limit=10)
     new_jobs_path: Path | None = None
     if state_db_enabled:
         new_jobs_path = write_csv(
@@ -4636,6 +4865,7 @@ def main(argv: list[str] | None = None) -> int:
         ("Boards file", str(cfg.boards_file.resolve())),
         ("Run history file", str(cfg.run_history_file.resolve())),
         ("Apply list", str(apply_list_path.resolve())),
+        ("Top 10 today", str(top10_path.resolve())),
         (
             "Google Form links",
             str(sum(1 for job in all_jobs if (job.form_url or "").strip())),
@@ -4778,6 +5008,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
     console.print(f"    Apply list: {apply_list_path}")
+    console.print(f"    Top 10 today: {top10_path}")
     console.print(
         f"    India/remote dump ({cfg.max_age_days}d): {wide_path} "
         f"({len(wide_rows)} rows)"
