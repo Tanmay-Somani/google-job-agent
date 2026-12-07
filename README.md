@@ -110,6 +110,7 @@ out/results/       the results
   teamtailor.csv
   breezy.csv
   jibe.csv           Jibe career sites (custom-domain boards)
+  binary.csv         Binary (binary.so) career pages
   remotive.csv       remote-job feeds
   remoteok.csv
   arbeitnow.csv
@@ -149,6 +150,7 @@ judged. The dropped count appears as `Too old` in the results table. Set
 | `teamtailor` | Teamtailor boards | `{board}.teamtailor.com/jobs.json` |
 | `breezy` | Breezy HR boards | `{board}.breezy.hr/json` |
 | `jibe` | Jibe career sites (custom domains, e.g. `jobs.keysight.com`) | `{host}/api/jobs?limit=100&page=N` |
+| `binary` | Binary (binary.so) career pages | `binary.so/{handle}` (Next.js RSC payload) |
 | `remotive` | Remotive remote feed | `remotive.com/api/remote-jobs` |
 | `remoteok` | Remote OK feed | `remoteok.com/api` |
 | `arbeitnow` | Arbeitnow feed | `arbeitnow.com/api/job-board-api` |
@@ -183,6 +185,30 @@ Only the first `MAX_JIBE_JOBS` rows are read from one host. With `INDIA_ONLY=1`
 cut Indian roles off a large global board; if a tenant ignores that filter the
 adapter falls back to the plain listing. A Jibe site on a sub-path rather than a
 dedicated host is not supported.
+
+### Binary career pages
+
+**Binary** (`binary.so`, backed by `apply.so`) is an ATS used by AI startups.
+Each workspace has a public page at `https://binary.so/{handle}` and every open
+role is a form at `https://binary.so/{id}`. The page is a Next.js app that
+embeds its data in the React Server Components payload, so the adapter parses
+that instead of calling an internal API:
+
+```csv
+site,board
+binary,potpie-ai
+```
+
+The verified live handles ship in `data/seeds/binary.csv` (`binary`,
+`potpie-ai`, `sundial`, `leap`, `lossfunk`). The listing already carries the
+title, location and created date; the per-form page adds the published date and
+the description, capped by `MAX_BINARY_DETAILS` (default **20**). Forms whose
+status is `CLOSED`, `ARCHIVED` or `DRAFT` are skipped.
+
+An unknown handle returns HTTP **200** with a generic page rather than a 404, so
+the adapter treats a page without `initialData` as an error. That makes
+`--check-boards` report the board as dead (and disable it) even though the
+status code looked healthy.
 
 ### Remote-job feeds
 
@@ -324,6 +350,7 @@ API key is required.
 | `MAX_SMARTRECRUITERS_DETAILS` | `40` | SmartRecruiters detail fetches per board (descriptions live on the detail endpoint). |
 | `MAX_FEED_JOBS` | `300` | Cap on entries read from one remote-job feed. |
 | `MAX_JIBE_JOBS` | `500` | Cap on rows read from one Jibe career site. |
+| `MAX_BINARY_DETAILS` | `20` | Cap on Binary per-form detail pages fetched for description and posted date. |
 | `MAX_INTERNSHALA_QUERIES` | `6` | Cap on Internshala keyword listing pages fetched per run. |
 | `MAX_INSTAHYRE_JOBS` | `105` | Cap on Instahyre rows (three skill pages of 35). |
 | `MAX_HIRIST_QUERIES` | `6` | Cap on Hirist keyword queries (30 rows each) per run. |
@@ -338,7 +365,7 @@ API key is required.
 | `SKIP_SENIOR` | `1` | Drop Senior / Lead / Mid-Level rows. |
 | `MAX_YEARS` | `2` | Drop postings that ask for more than this many years. Ranges count by their upper bound, so `2-5 years` is treated as 5. |
 | `DESCRIPTION_LIMIT` | `800` | Characters of description kept per row. |
-| `SITES` | all twenty | Restrict to `greenhouse,lever,ashby,workday,smartrecruiters,workable,recruitee,teamtailor,breezy,jibe,remotive,remoteok,arbeitnow,weworkremotely,himalayas,internshala,instahyre,hirist,cutshort,jobfound`. |
+| `SITES` | all twenty-one | Restrict to `greenhouse,lever,ashby,workday,smartrecruiters,workable,recruitee,teamtailor,breezy,jibe,binary,remotive,remoteok,arbeitnow,weworkremotely,himalayas,internshala,instahyre,hirist,cutshort,jobfound`. |
 | `MAX_BOARDS_PER_SITE` | `60` | Cap on boards scraped per site. |
 
 ## Run
@@ -442,6 +469,7 @@ out/results/
   teamtailor.csv
   breezy.csv
   jibe.csv           Jibe career sites (custom-domain boards)
+  binary.csv         Binary (binary.so) career pages
   remotive.csv       remote-job feeds
   remoteok.csv
   arbeitnow.csv

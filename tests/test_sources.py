@@ -244,6 +244,137 @@ class AtsAdapterTests(unittest.TestCase):
         self.assertEqual(jobs[0].job_id, "7")
 
 
+def binary_page(*chunks: str) -> str:
+    """Wrap RSC flight text in the ``self.__next_f.push`` scripts Binary emits."""
+    return "\n".join(
+        "<script>self.__next_f.push([1," + json.dumps(chunk) + "])</script>"
+        for chunk in chunks
+    )
+
+
+class BinaryAdapterTests(unittest.TestCase):
+    def _client(self, text_map):
+        return FakeClient(text_map=text_map)
+
+    def test_public_page_lists_forms_and_skips_closed_ones(self):
+        page_url = "https://binary.so/acme"
+        open_url = "https://binary.so/ABC123"
+        closed_url = "https://binary.so/DEF456"
+
+        initial = {
+            "pageName": "Acme",
+            "forms": [
+                {
+                    "identifier": "ABC123",
+                    "title": "AI Engineer",
+                    "locations": ["Bengaluru"],
+                    "createdTime": "2026-01-02T00:00:00.000Z",
+                },
+                {
+                    "identifier": "DEF456",
+                    "title": "Closed Role",
+                    "locations": ["Bengaluru"],
+                    "createdTime": "2026-01-02T00:00:00.000Z",
+                },
+            ],
+        }
+        description = "<p>Build AI with Python</p>"
+        open_detail = (
+            '{"id":"ABC123","name":"AI Engineer","status":"PUBLISHED",'
+            '"createdTimestamp":"2026-01-02T00:00:00.000Z",'
+            '"publishedTimestamp":"2026-01-03T00:00:00.000Z",'
+            '"locations":["Bengaluru"],"description":"$48"}'
+            f"\n48:T{len(description):x},{description}"
+        )
+        closed_detail = (
+            '{"id":"DEF456","name":"Closed Role","status":"CLOSED",'
+            '"createdTimestamp":"2026-01-02T00:00:00.000Z",'
+            '"publishedTimestamp":"2026-01-03T00:00:00.000Z",'
+            '"locations":["Bengaluru"],"description":"$49"}'
+            f"\n49:T{len('<p>Gone</p>'):x},<p>Gone</p>"
+        )
+
+        client = self._client({
+            page_url: binary_page('{"initialData":' + json.dumps(initial) + "}"),
+            open_url: binary_page(open_detail),
+            closed_url: binary_page(closed_detail),
+        })
+        jobs = main.fetch_binary(client, "acme", main.Config())
+
+        self.assertEqual(len(jobs), 1)
+        job = jobs[0]
+        self.assertEqual(job.site, "binary")
+        self.assertEqual(job.board, "acme")
+        self.assertEqual(job.company, "Acme")
+        self.assertEqual(job.title, "AI Engineer")
+        self.assertEqual(job.job_id, "ABC123")
+        self.assertEqual(job.location_raw, "Bengaluru")
+        self.assertEqual(job.posted_date, "2026-01-03")
+        self.assertEqual(job.job_url, open_url)
+        self.assertEqual(job.apply_url, open_url)
+        self.assertEqual(job.source_page, page_url)
+        self.assertIn("Build AI with Python", job.description)
+
+    def test_missing_initial_data_raises_for_an_unknown_handle(self):
+        client = self._client(
+            {"https://binary.so/nope": binary_page('{"something":"else"}')}
+        )
+        with self.assertRaises(ValueError):
+            main.fetch_binary(client, "nope", main.Config())
+
+    def test_detail_failure_keeps_the_listing_row(self):
+        page_url = "https://binary.so/acme"
+        job_url = "https://binary.so/ABC123"
+        initial = {
+            "pageName": "Acme",
+            "forms": [{
+                "identifier": "ABC123",
+                "title": "AI Engineer",
+                "locations": ["Pune"],
+                "createdTime": "2026-01-02T00:00:00.000Z",
+            }],
+        }
+        client = self._client({
+            page_url: binary_page('{"initialData":' + json.dumps(initial) + "}"),
+        })
+        jobs = main.fetch_binary(client, "acme", main.Config())
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].posted_date, "2026-01-02")
+        self.assertEqual(jobs[0].description, "")
+
+    def test_flight_row_resolves_the_description_reference(self):
+        text = '{"description":"$48"}\n48:T3,<p>x</p>'
+        self.assertEqual(main._binary_flight_row(text, "$48"), "<p>")
+        self.assertEqual(main._binary_flight_row(text, "plain text"), "plain text")
+        self.assertEqual(main._binary_flight_row(text, "$99"), "")
+
+    def test_missing_location_reference_becomes_empty_not_characters(self):
+        page_url = "https://binary.so/acme"
+        job_url = "https://binary.so/ABC123"
+        initial = {
+            "pageName": "Acme",
+            "forms": [{
+                "identifier": "ABC123",
+                "title": "AI Engineer",
+                "locations": "$undefined",
+                "createdTime": "2026-01-02T00:00:00.000Z",
+            }],
+        }
+        detail = (
+            '{"id":"ABC123","name":"AI Engineer","status":"PUBLISHED",'
+            '"createdTimestamp":"2026-01-02T00:00:00.000Z",'
+            '"locations":"$undefined","description":"$48"}'
+            f"\n48:T3,<p>"
+        )
+        client = self._client({
+            page_url: binary_page('{"initialData":' + json.dumps(initial) + "}"),
+            job_url: binary_page(detail),
+        })
+        jobs = main.fetch_binary(client, "acme", main.Config())
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].location_raw, "")
+
+
 class FeedAdapterTests(unittest.TestCase):
     def test_remotive(self):
         url = "https://remotive.com/api/remote-jobs?limit=200"
