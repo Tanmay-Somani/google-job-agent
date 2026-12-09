@@ -31,24 +31,24 @@ class DailyPenaltyTests(unittest.TestCase):
     def day(self, days_ago: int) -> str:
         return (self.today - timedelta(days=days_ago)).isoformat()
 
-    def test_yesterday_is_ten_points_lower(self):
+    def test_yesterday_is_five_points_lower(self):
         fresh = score_job(make_job(self.day(0)))
         older = score_job(make_job(self.day(1)))
-        self.assertEqual(round(fresh - older, 1), 10.0)
+        self.assertEqual(round(fresh - older, 1), 5.0)
         self.assertGreater(fresh, older)
 
-    def test_every_extra_day_costs_ten_more_points(self):
+    def test_every_extra_day_costs_five_more_points(self):
         scores = [score_job(make_job(self.day(offset))) for offset in range(5)]
         differences = [round(a - b, 1) for a, b in zip(scores, scores[1:])]
-        self.assertEqual(differences, [10.0, 10.0, 10.0, 10.0])
+        self.assertEqual(differences, [5.0, 5.0, 5.0, 5.0])
 
     def test_undated_job_is_treated_as_yesterday(self):
         undated = score_job(make_job(None))
         yesterday = score_job(make_job(self.day(1)))
         self.assertEqual(undated, yesterday)
 
-    def test_ten_days_old_is_zero(self):
-        self.assertEqual(score_job(make_job(self.day(10))), 0.0)
+    def test_twenty_days_old_is_zero(self):
+        self.assertEqual(score_job(make_job(self.day(20))), 0.0)
 
     def test_score_stays_bounded(self):
         for offset in range(-2, 16):

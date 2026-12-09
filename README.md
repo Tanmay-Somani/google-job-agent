@@ -493,8 +493,8 @@ highest-scoring row is kept, so the same foundation cannot fill the list.
 
 Scores come from `scoring.py`: 40 points for skill-term matches, 20 for
 entry-level fit, 15 for an India / preferred-city location and 10 for having a
-Google Form or direct apply link. Then **10 points are subtracted for every
-calendar day older than today** (a posting from yesterday is 10 points lower
+Google Form or direct apply link. Then **5 points are subtracted for every
+calendar day older than today** (a posting from yesterday is 5 points lower
 than the same posting today). Jobs without a date are treated as one day old.
 Missing fields score zero for that component; the result is always 0-100. The
 starting weights are hard-coded in `DEFAULT_WEIGHTS` for now.

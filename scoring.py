@@ -4,7 +4,7 @@ Pure, file-free scoring so it can be used by the scraper and re-run over
 saved CSVs.  ``score_job`` accepts either a ``main.Job`` dataclass or a
 CSV-style mapping (for example a row from ``out/results/*.csv``).
 
-Scoring subtracts 10 points for every calendar day older than today; a job
+Scoring subtracts 5 points for every calendar day older than today; a job
 without a date is treated as one day old.  The feedback loop later loads
 ``data/weights.json`` over ``DEFAULT_WEIGHTS`` and passes it in; this module
 never reads or writes files itself.
@@ -75,7 +75,7 @@ DEFAULT_WEIGHTS = {
     # Jobs without a date are treated as this many days old.
     "unknown_date_days": 1,
     # Direct score penalty per calendar day older than today.
-    "daily_penalty": 10.0,
+    "daily_penalty": 5.0,
     "skills_saturation": 3.0,
 }
 
@@ -211,7 +211,7 @@ def score_job(job, weights=DEFAULT_WEIGHTS) -> float:
     if total_weight <= 0:
         return 0.0
     total = sum(scores[key] * float(components.get(key, 0.0)) for key in scores)
-    daily_penalty = float(weights.get("daily_penalty", 10.0)) * calendar_days_old
+    daily_penalty = float(weights.get("daily_penalty", 5.0)) * calendar_days_old
     return round(
         min(100.0, max(0.0, 100.0 * total / total_weight - daily_penalty)),
         1,
