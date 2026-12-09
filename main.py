@@ -12,7 +12,6 @@ Sources (all use public, unauthenticated endpoints)
     workday      https://{tenant}.wd*.myworkdayjobs.com/wday/cxs/{tenant}/{site}/jobs
     jobfound     https://jobfound.org/feeds/jobs  (Atom feed, employer apply links)
     internshala  https://internshala.com/jobs/keywords-{term}  (India only)
-    instahyre    https://www.instahyre.com/api/v1/job_search/  (India only)
     hirist       https://gladiator.hirist.tech/job/search  (India only)
     cutshort     https://cutshort.io/jobs/{category}  (India only, Next.js SSR)
     jibe         https://{host}/api/jobs  (Jibe/iCIMS career sites)
@@ -138,7 +137,6 @@ SEED_BOARDS: dict[str, list[str]] = {
     "internshala": ["feed"],
     # India-specific boards added in Tier 2.  Each is a single query source
     # (keyword-driven or a paginated national listing), so one pseudo-board.
-    "instahyre": ["feed"],
     "hirist": ["feed"],
     "cutshort": ["feed"],
 }
@@ -168,7 +166,6 @@ FEED_SOURCES = {
     "weworkremotely",
     "himalayas",
     "internshala",
-    "instahyre",
     "hirist",
     "cutshort",
 }
@@ -929,9 +926,6 @@ class Config:
     # Internshala is fetched per title keyword (internships + jobs).  Cap the
     # number of keywords so the HTML scrape stays small and polite.
     max_internshala_queries: int = 6
-    # Instahyre's public API is paginated nationally; cap the rows so the run
-    # stays bounded (35 per page).
-    max_instahyre_jobs: int = 105
     # Hirist is queried per title keyword (30 rows per query).
     max_hirist_queries: int = 6
     # Cutshort renders 50 jobs per category page (~1.2 MB each).  Cap the
@@ -969,7 +963,7 @@ class Config:
             "breezy", "jibe", "binary",
             "jobfound", "remotive", "remoteok", "arbeitnow",
             "weworkremotely", "himalayas", "internshala",
-            "instahyre", "hirist", "cutshort",
+            "hirist", "cutshort",
         ]
     )
 
@@ -1068,13 +1062,6 @@ class Config:
             env_get(
                 "MAX_INTERNSHALA_QUERIES",
                 str(cfg.max_internshala_queries),
-                env_values,
-            )
-        )
-        cfg.max_instahyre_jobs = int(
-            env_get(
-                "MAX_INSTAHYRE_JOBS",
-                str(cfg.max_instahyre_jobs),
                 env_values,
             )
         )
@@ -3207,88 +3194,10 @@ def fetch_internshala(
 # --------------------------------------------------------------------------- #
 # Tier 2: India-specific job boards
 # --------------------------------------------------------------------------- #
-INSTAHYRE_API_URL = "https://www.instahyre.com/api/v1/job_search/"
-INSTAHYRE_PAGE_SIZE = 35
-# Instahyre has no title filter, but `skills=` narrows the national listing to
-# the roles this scraper cares about.  One page is fetched per skill.
-INSTAHYRE_SKILL_TERMS = ("AI", "Machine Learning", "Data Science")
-
 HIRIST_API_URL = "https://gladiator.hirist.tech/job/search"
 HIRIST_PAGE_SIZE = 30
 
 CUTSHORT_LISTING_URL = "https://cutshort.io/jobs/{slug}"
-
-
-def fetch_instahyre(client: Client, board: str = "feed") -> list[Job]:
-    """Read Instahyre's public job-search JSON API.
-
-    Instahyre is an India-only tech hiring platform, so every row is tagged
-    ``IN``.  The listing carries skills but no description or posted date; the
-    API is paginated nationally and capped by ``MAX_INSTAHYRE_JOBS``.
-    """
-    del board
-    cfg = client.cfg
-    stamp = now_utc()
-    stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
-    jobs: list[Job] = []
-    seen_ids: set[str] = set()
-    max_jobs = max(1, cfg.max_instahyre_jobs)
-
-    for skill in INSTAHYRE_SKILL_TERMS:
-        if len(jobs) >= max_jobs:
-            break
-        url = (
-            f"{INSTAHYRE_API_URL}?limit={INSTAHYRE_PAGE_SIZE}&offset=0"
-            f"&skills={quote(skill)}"
-        )
-        try:
-            data = client.get_json(url)
-        except Exception as exc:  # noqa: BLE001
-            print(f"    [instahyre] {skill}: {exc}")
-            continue
-        for item in data.get("objects") or []:
-            if len(jobs) >= max_jobs:
-                break
-            job_id = str(item.get("id") or "")
-            if job_id and job_id in seen_ids:
-                continue
-            if job_id:
-                seen_ids.add(job_id)
-            title = (item.get("title") or item.get("candidate_title") or "").strip()
-            if not title:
-                continue
-            employer = item.get("employer") or {}
-            company = (employer.get("company_name") or "").strip()
-            locations = str(item.get("locations") or "").strip()
-            # Instahyre only lists Indian roles; make that explicit so the
-            # India-only gate never has to guess.
-            location_raw = f"{locations}, India" if locations else "India"
-            keywords = [str(k) for k in item.get("keywords") or [] if k]
-            description = (
-                f"Skills: {', '.join(keywords)}" if keywords else ""
-            )
-            job_url = item.get("public_url") or ""
-            jobs.append(Job(
-                site="instahyre",
-                title=title,
-                company=company,
-                location_raw=location_raw,
-                employment_type="",
-                posted_at_utc="",
-                posted_date="",
-                source_posted_text="",
-                job_id=job_id,
-                job_url=job_url,
-                apply_url=job_url,
-                form_url="",
-                source_page=url,
-                description=description,
-                country_hint="IN",
-                board="feed",
-                retrieved_at_utc=stamp_utc,
-                retrieved_at_local=stamp_local,
-            ))
-    return jobs
 
 
 def fetch_hirist(
@@ -4174,8 +4083,6 @@ def probe_url_for(site: str, board: str) -> str:
         return HIMALAYAS_RSS_URL
     if site == "internshala":
         return INTERNSHALA_BASE + "/jobs/"
-    if site == "instahyre":
-        return INSTAHYRE_API_URL
     if site == "hirist":
         return HIRIST_API_URL
     if site == "cutshort":
@@ -4635,7 +4542,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma separated sites: greenhouse,lever,ashby,workday,"
         "smartrecruiters,workable,recruitee,teamtailor,breezy,jibe,"
         "jobfound,remotive,remoteok,arbeitnow,weworkremotely,himalayas,"
-        "internshala,instahyre,hirist,cutshort",
+        "internshala,hirist,cutshort",
     )
     parser.add_argument(
         "--no-discovery", action="store_true",
@@ -4896,7 +4803,6 @@ def main(argv: list[str] | None = None) -> int:
         "weworkremotely": lambda board: fetch_weworkremotely(client, board),
         "himalayas": lambda board: fetch_himalayas(client, board),
         "internshala": lambda board: fetch_internshala(client, board, cfg),
-        "instahyre": lambda board: fetch_instahyre(client, board),
         "hirist": lambda board: fetch_hirist(client, board, cfg),
         "cutshort": lambda board: fetch_cutshort(client, board, cfg),
     }

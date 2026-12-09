@@ -494,34 +494,6 @@ class InternshalaTests(unittest.TestCase):
 
 
 class IndiaBoardTests(unittest.TestCase):
-    def test_instahyre_reads_the_public_api(self):
-        cfg = main.Config()
-        cfg.max_instahyre_jobs = 1
-        url = (
-            "https://www.instahyre.com/api/v1/job_search/?limit=35&offset=0"
-            "&skills=AI"
-        )
-        client = FakeClient(cfg, json_map={url: {
-            "objects": [{
-                "id": 446995,
-                "title": "AI Engineer",
-                "candidate_title": "AI Engineer",
-                "locations": "Gurgaon",
-                "public_url": "https://www.instahyre.com/job-446995-ai-engineer/",
-                "keywords": ["Python", "LangChain"],
-                "employer": {"company_name": "Sciometrix"},
-            }],
-            "meta": {"next": None, "total_count": 1},
-        }})
-        jobs = main.fetch_instahyre(client)
-        self.assertEqual(len(jobs), 1)
-        self.assertEqual(jobs[0].site, "instahyre")
-        self.assertEqual(jobs[0].board, "feed")
-        self.assertEqual(jobs[0].company, "Sciometrix")
-        self.assertEqual(jobs[0].country_hint, "IN")
-        self.assertIn("Gurgaon, India", jobs[0].location_raw)
-        self.assertIn("Python", jobs[0].description)
-
     def test_hirist_reads_the_public_api(self):
         cfg = main.Config()
         cfg.titles = ["AI"]

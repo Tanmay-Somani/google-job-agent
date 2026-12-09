@@ -75,9 +75,7 @@
       pages (no query strings, which robots.txt disallows), one page per title,
       capped by `MAX_INTERNSHALA_QUERIES`; parses title, company, city,
       stipend/salary, skills and relative posted chip; tagged `IN`
-- [x] **Tier 2 India-specific boards** - Instahyre (`api/v1/job_search`,
-      skill-filtered by AI / Machine Learning / Data Science, capped by
-      `MAX_INSTAHYRE_JOBS`), Hirist (`gladiator.hirist.tech/job/search`, one
+- [x] **Tier 2 India-specific boards** - Hirist (`gladiator.hirist.tech/job/search`, one
       query per title, capped by `MAX_HIRIST_QUERIES`) and Cutshort
       (server-rendered category pages parsed from `__NEXT_DATA__`, capped by
       `MAX_CUTSHORT_PAGES`). All rows are tagged `IN` and use the `feed`

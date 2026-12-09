@@ -117,7 +117,6 @@ out/results/       the results
   weworkremotely.csv
   himalayas.csv
   internshala.csv    Internshala keyword listings (India only)
-  instahyre.csv      Instahyre skill-filtered listings (India only)
   hirist.csv         Hirist keyword listings (India only)
   cutshort.csv       Cutshort category listings (India only)
   jobfound.csv
@@ -157,7 +156,6 @@ judged. The dropped count appears as `Too old` in the results table. Set
 | `weworkremotely` | We Work Remotely RSS | `weworkremotely.com/remote-jobs.rss` |
 | `himalayas` | Himalayas RSS | `himalayas.app/jobs/rss` |
 | `internshala` | Internshala keyword listings (HTML) | `internshala.com/jobs/keywords-{term}` |
-| `instahyre` | Instahyre skill-filtered listings (JSON) | `instahyre.com/api/v1/job_search/?skills={skill}` |
 | `hirist` | Hirist keyword listings (JSON) | `gladiator.hirist.tech/job/search?query={term}` |
 | `cutshort` | Cutshort category listings (Next.js SSR) | `cutshort.io/jobs/{category}` |
 | `jobfound` | jobfound.org's aggregated Atom feed | `jobfound.org/feeds/jobs` |
@@ -230,14 +228,10 @@ city, stipend/salary, skills and its relative posted chip. Every row is tagged
 
 ### India-specific boards (Tier 2)
 
-`instahyre`, `hirist` and `cutshort` are India-only platforms, so every row is
+`hirist` and `cutshort` are India-only platforms, so every row is
 tagged `IN` and the strict India-only gate accepts it. They use the pseudo-board
 `feed` and are fetched once per run.
 
-- **Instahyre** has no title filter, so the adapter queries its public JSON API
-  by skill (`AI`, `Machine Learning`, `Data Science`), one page per skill, capped
-  by `MAX_INSTAHYRE_JOBS` (default 105). The listing exposes skills but no
-  description or posted date.
 - **Hirist** is queried per title keyword, 30 rows each, capped by
   `MAX_HIRIST_QUERIES`. The adapter keeps company, city, experience band, skills
   and salary in the description and uses `createdTimeMs` for the posted date.
@@ -352,7 +346,6 @@ API key is required.
 | `MAX_JIBE_JOBS` | `500` | Cap on rows read from one Jibe career site. |
 | `MAX_BINARY_DETAILS` | `20` | Cap on Binary per-form detail pages fetched for description and posted date. |
 | `MAX_INTERNSHALA_QUERIES` | `6` | Cap on Internshala keyword listing pages fetched per run. |
-| `MAX_INSTAHYRE_JOBS` | `105` | Cap on Instahyre rows (three skill pages of 35). |
 | `MAX_HIRIST_QUERIES` | `6` | Cap on Hirist keyword queries (30 rows each) per run. |
 | `MAX_CUTSHORT_PAGES` | `3` | Cap on Cutshort category pages (50 jobs each) per run. |
 | `PERSIST_BOARDS` | `1` | Set to `0` to stop writing `boards.csv`. |
@@ -365,7 +358,7 @@ API key is required.
 | `SKIP_SENIOR` | `1` | Drop Senior / Lead / Mid-Level rows. |
 | `MAX_YEARS` | `2` | Drop postings that ask for more than this many years. Ranges count by their upper bound, so `2-5 years` is treated as 5. |
 | `DESCRIPTION_LIMIT` | `800` | Characters of description kept per row. |
-| `SITES` | all twenty-one | Restrict to `greenhouse,lever,ashby,workday,smartrecruiters,workable,recruitee,teamtailor,breezy,jibe,binary,remotive,remoteok,arbeitnow,weworkremotely,himalayas,internshala,instahyre,hirist,cutshort,jobfound`. |
+| `SITES` | all twenty | Restrict to `greenhouse,lever,ashby,workday,smartrecruiters,workable,recruitee,teamtailor,breezy,jibe,binary,remotive,remoteok,arbeitnow,weworkremotely,himalayas,internshala,hirist,cutshort,jobfound`. |
 | `MAX_BOARDS_PER_SITE` | `60` | Cap on boards scraped per site. |
 
 ## Run
@@ -379,7 +372,7 @@ python main.py --no-robots-check  # skip the advisory robots.txt check
 python main.py --no-state-db      # no seen-jobs delta (no NEW flag / new_jobs CSV)
 python main.py --no-india-only    # keep non-India remote rows
 python main.py --sites greenhouse,lever
-python main.py --sites internshala,instahyre,hirist,cutshort   # India-only sources
+python main.py --sites internshala,hirist,cutshort   # India-only sources
 python main.py --titles "AI Engineer,ML Engineer" --locations "India,Pune"
 python main.py --out out --delay 2
 ```
@@ -476,7 +469,6 @@ out/results/
   weworkremotely.csv
   himalayas.csv
   internshala.csv    Internshala keyword listings (India only)
-  instahyre.csv      Instahyre skill-filtered listings (India only)
   hirist.csv         Hirist keyword listings (India only)
   cutshort.csv       Cutshort category listings (India only)
   jobfound.csv       jobfound.org's aggregated feed
@@ -558,7 +550,6 @@ count as remote.
 | Arbeitnow | `created_at` (epoch seconds) |
 | We Work Remotely / Himalayas | the RSS `pubDate` |
 | Internshala | the card's relative chip (`2 days ago`) |
-| Instahyre | not exposed by the listing (blank) |
 | Hirist | `createdTimeMs` (epoch milliseconds) |
 | Cutshort | `jobFactSummary.postedDate`, falling back to the ObjectId timestamp |
 | jobfound | the feed's `<published>` (ISO-8601) |
