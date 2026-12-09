@@ -486,7 +486,8 @@ out/results/
 highest score first, and every row has a working apply link. A new timestamped
 file is written each run, so earlier runs are never overwritten.
 `top10_today.csv` is the same list cut to the 10 best-scoring rows and
-overwritten on every run.
+overwritten on every run. When a company posts several roles, only its
+highest-scoring row is kept, so the same foundation cannot fill the list.
 
 Scores come from `scoring.py`: 40 points for skill-term matches, 20 for
 entry-level fit, 15 for an India / preferred-city location and 10 for having a

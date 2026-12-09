@@ -3753,6 +3753,35 @@ def dedupe(jobs: list[Job]) -> list[Job]:
     return unique
 
 
+def company_key(company: str) -> str:
+    """Normalise an employer name so case / punctuation do not split groups."""
+    return re.sub(r"[^a-z0-9]+", " ", (company or "").lower()).strip()
+
+
+def best_per_company(jobs: list[Job]) -> list[Job]:
+    """Keep only the highest-scoring role for each employer.
+
+    Foundation and aggregator boards often post several near-identical roles
+    under one company name.  Applying to each of them is noise, so one row per
+    employer survives.  Rows without a company name are never grouped; there is
+    nothing safe to group them by.
+    """
+    best_index: dict[str, int] = {}
+    for index, job in enumerate(jobs):
+        key = company_key(job.company)
+        if not key:
+            continue
+        current = best_index.get(key)
+        if current is None or job.score > jobs[current].score:
+            best_index[key] = index
+    return [
+        job
+        for index, job in enumerate(jobs)
+        if not company_key(job.company)
+        or best_index[company_key(job.company)] == index
+    ]
+
+
 def is_india_or_remote(country: str, location_raw: str) -> bool:
     """True for postings someone based in India could actually take.
 
@@ -4911,16 +4940,26 @@ def main(argv: list[str] | None = None) -> int:
     console.rule("[3/4] Writing output files")
     cfg.out_dir.mkdir(parents=True, exist_ok=True)
     all_jobs: list[Job] = []
+    for site in sorted(per_site):
+        all_jobs.extend(per_site[site])
+    all_jobs = score_and_sort(all_jobs)
+    all_jobs = dedupe(all_jobs)
+    all_jobs = best_per_company(all_jobs)
+    score_and_sort(all_jobs)
+
+    # Rebuild the per-site buckets from the filtered list so the site CSVs, the
+    # workbook and the apply lists all agree on what survived.
+    per_site = {site: [] for site in per_site}
+    for job in all_jobs:
+        per_site.setdefault(job.site, []).append(job)
+
     summary: list[tuple[str, ...]] = []
     for site in sorted(per_site):
         jobs = score_and_sort(per_site[site])
         csv_path = cfg.out_dir / f"{site}.csv"
         write_csv(csv_path, jobs)
         per_site[site] = jobs
-        all_jobs.extend(jobs)
         summary.append((site, len(jobs), csv_path.name))
-    all_jobs = dedupe(all_jobs)
-    score_and_sort(all_jobs)
 
     # --- Tier 3.1: persistent seen-jobs state + delta ---------------------- #
     # Harvest employer ATS links out of the rows we just scraped, so the next
@@ -5097,6 +5136,7 @@ def main(argv: list[str] | None = None) -> int:
     table.add_column("Site", style="bold")
     table.add_column("Scraped", justify="right")
     table.add_column("Kept", justify="right")
+    table.add_column("Duplicates", justify="right")
     table.add_column("No title match", justify="right")
     table.add_column("No location match", justify="right")
     table.add_column("US roles", justify="right")
@@ -5104,12 +5144,17 @@ def main(argv: list[str] | None = None) -> int:
     table.add_column("Too senior", justify="right")
     table.add_column("Too old", justify="right")
     table.add_column("CSV file", min_width=22)
+    total_duplicates = 0
     for site in sorted(stats_by_site):
         stats = stats_by_site[site]
+        kept = len(per_site.get(site, []))
+        duplicates = max(0, stats["kept"] - kept)
+        total_duplicates += duplicates
         table.add_row(
             site,
             str(stats["scraped"]),
-            str(stats["kept"]),
+            str(kept),
+            str(duplicates),
             str(stats["no_title_match"]),
             str(stats["no_location_match"]),
             str(stats["us_location"]),
@@ -5118,7 +5163,8 @@ def main(argv: list[str] | None = None) -> int:
             str(stats["too_old"]),
             f"{site}.csv",
         )
-    table.add_row("[bold]TOTAL[/bold]", "", f"[bold]{len(all_jobs)}[/bold]", "", "", "", "", "", "",
+    table.add_row("[bold]TOTAL[/bold]", "", f"[bold]{len(all_jobs)}[/bold]",
+                  str(total_duplicates), "", "", "", "", "", "",
                   f"{written.name}")
     console.print(table)
     timing = (

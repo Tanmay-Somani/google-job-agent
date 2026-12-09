@@ -266,6 +266,20 @@ class DedupeTests(unittest.TestCase):
         ]
         self.assertEqual(len(main.dedupe(jobs)), 2)
 
+    def test_keeps_the_highest_scoring_role_per_company(self):
+        high = make_job(job_id="1", company="NayePankh Foundation", score=80)
+        low = make_job(job_id="2", company="nayepankh  foundation", score=40)
+        other = make_job(job_id="3", company="Acme", score=10)
+        kept = main.best_per_company([high, low, other])
+        self.assertEqual([job.job_id for job in kept], ["1", "3"])
+
+    def test_blank_company_is_never_grouped(self):
+        jobs = [
+            make_job(job_id="1", company="", score=10),
+            make_job(job_id="2", company="", score=5),
+        ]
+        self.assertEqual(len(main.best_per_company(jobs)), 2)
+
 
 class USLocationFilterTests(unittest.TestCase):
     def setUp(self):
