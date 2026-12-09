@@ -184,6 +184,31 @@ class SeedPackTests(unittest.TestCase):
             boards = main.load_boards_file(Path(tmp) / "missing.csv", cfg)
             self.assertIn("from-seed", boards["greenhouse"])
 
+    def test_india_seed_packs_load_before_global_ones(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            seeds = Path(tmp) / "seeds"
+            seeds.mkdir()
+            (seeds / "global_second.csv").write_text(
+                "site,board\nashby,global-board\n", encoding="utf-8"
+            )
+            (seeds / "india_first.csv").write_text(
+                "site,board\nashby,india-board\n", encoding="utf-8"
+            )
+            packs = main.load_seed_packs(seeds)
+            self.assertEqual(packs["ashby"], ["india-board", "global-board"])
+
+    def test_india_ashby_pack_is_wired_into_the_board_list(self):
+        seeds = Path(__file__).resolve().parent.parent / "data" / "seeds"
+        packs = main.load_seed_packs(seeds)
+        for board in (
+            "Meraki-Labs",
+            "wisdom-ai",
+            "anuvaya",
+            "cerebras",
+            "mistral.ai",
+        ):
+            self.assertIn(board, packs["ashby"])
+
 
 class HarvestTests(unittest.TestCase):
     def test_harvests_greenhouse_lever_and_ashby_from_apply_urls(self):

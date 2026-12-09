@@ -1,14 +1,17 @@
 site,board
 arbeitnow,feed
+ashby,Meraki-Labs
 ashby,airwallex
 ashby,alan
 ashby,alt
 ashby,ambiencehealthcare
 ashby,amplify
+ashby,anuvaya
 ashby,anyscale
 ashby,ashby
 ashby,baseten
 ashby,casium
+ashby,cerebras
 ashby,circle
 ashby,clickhouse
 ashby,cognition
@@ -30,6 +33,7 @@ ashby,lyric
 ashby,mento
 ashby,mercor
 ashby,miro
+ashby,mistral.ai
 ashby,modal
 ashby,notion
 ashby,nylas
@@ -57,6 +61,7 @@ ashby,valon
 ashby,versemedical
 ashby,vitalize
 ashby,webflow
+ashby,wisdom-ai
 binary,binary
 binary,leap
 binary,lossfunk
@@ -278,6 +283,7 @@ workday,autodesk.wd1.myworkdayjobs.com/Ext
 workday,bristolmyerssquibb.wd5.myworkdayjobs.com/BMS
 workday,bullhorn.wd1.myworkdayjobs.com/BullhornCareers
 workday,cigna.wd5.myworkdayjobs.com/CignaCareers
+workday,cigna.wd5.myworkdayjobs.com/cignacareers
 workday,cisco.wd5.myworkdayjobs.com/Cisco_Careers
 workday,erm.wd3.myworkdayjobs.com/ERM_Careers
 workday,genpact.wd108.myworkdayjobs.com/External_Careers

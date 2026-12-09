@@ -1651,7 +1651,14 @@ def load_seed_packs(seeds_dir: Path) -> dict[str, list[str]]:
     packs: dict[str, list[str]] = {}
     if not seeds_dir or not seeds_dir.is_dir():
         return packs
-    for path in sorted(seeds_dir.glob("*.csv")):
+    # India packs load first so their boards sit at the front of each site list
+    # and survive the per-site ``MAX_BOARDS_PER_SITE`` cutoff.  The tool is
+    # India-only by default, so a curated Indian board outranks a global one.
+    paths = sorted(
+        seeds_dir.glob("*.csv"),
+        key=lambda path: (not path.name.lower().startswith("india"), path.name),
+    )
+    for path in paths:
         try:
             with path.open("r", encoding="utf-8-sig", newline="") as handle:
                 rows = list(csv.DictReader(handle))
@@ -1679,10 +1686,14 @@ def load_boards_file(path: Path, cfg: Config) -> dict[str, list[str]]:
         if board not in boards[site]:
             boards[site].append(board)
 
-    for site, seeds in SEED_BOARDS.items():
+    # Curated seed packs load before the hardcoded defaults.  India packs are
+    # already ordered first inside ``load_seed_packs``, so the boards most
+    # likely to carry Indian roles sit at the front of each site list and
+    # survive the per-site ``MAX_BOARDS_PER_SITE`` cutoff.
+    for site, seeds in load_seed_packs(cfg.seeds_dir).items():
         for seed in seeds:
             add(site, seed)
-    for site, seeds in load_seed_packs(cfg.seeds_dir).items():
+    for site, seeds in SEED_BOARDS.items():
         for seed in seeds:
             add(site, seed)
     if path.is_file():

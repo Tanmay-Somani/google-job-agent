@@ -273,7 +273,9 @@ the row has no other link.
 ## How boards are found
 
 1. **Seed packs** - verified boards ship in `data/seeds/*.csv`. Add your own
-   rows there to cover a new company.
+   rows there to cover a new company. `india_ashby.csv` keeps the India-heavy
+   Ashby boards (`Meraki-Labs`, `wisdom-ai`, `anuvaya`, `cerebras`,
+   `mistral.ai`) in the list even when `boards.csv` is rebuilt.
 2. **`data/boards.csv`** - the cached board list, read on every run. Boards
    harvested from employer apply links in scraped rows are added here too, so
    the list grows with every run.
@@ -323,7 +325,7 @@ API key is required.
 | `SEARCH_TERMS_FILE` | `data/search_terms.csv` | The search matrix CSV. |
 | `TITLES` | see the matrix above | Title keywords. Used only when the matrix CSV is missing. |
 | `LOCATIONS` | `India,Bangalore,Bengaluru,Hyderabad,Pune,Chennai,Indore,Remote` | Location keywords. Used only when the matrix CSV is missing. |
-| `MAX_BOARDS_PER_SITE` | `25` | Cap on boards scraped per site. |
+| `MAX_BOARDS_PER_SITE` | `30` | Cap on boards scraped per site. |
 | `DATA_DIR` | `data` | Folder for the script's state files. |
 | `BOARDS_FILE` | `data/boards.csv` | Board cache location. |
 | `OUT_DIR` | `out/results` | Output directory. |
@@ -359,7 +361,7 @@ API key is required.
 | `MAX_YEARS` | `2` | Drop postings that ask for more than this many years. Ranges count by their upper bound, so `2-5 years` is treated as 5. |
 | `DESCRIPTION_LIMIT` | `800` | Characters of description kept per row. |
 | `SITES` | all twenty | Restrict to `greenhouse,lever,ashby,workday,smartrecruiters,workable,recruitee,teamtailor,breezy,jibe,binary,remotive,remoteok,arbeitnow,weworkremotely,himalayas,internshala,hirist,cutshort,jobfound`. |
-| `MAX_BOARDS_PER_SITE` | `60` | Cap on boards scraped per site. |
+| `MAX_BOARDS_PER_SITE` | `30` | Cap on boards scraped per site. |
 
 ## Run
 
