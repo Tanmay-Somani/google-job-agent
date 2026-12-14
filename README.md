@@ -253,7 +253,7 @@ city, stipend/salary, skills and its relative posted chip. Every row is tagged
 tagged `IN` and the strict India-only gate accepts it. They use the pseudo-board
 `feed` and are fetched once per run.
 
-- **Hirist** is queried per title keyword, 30 rows each, capped by
+- **Hirist** is queried per title keyword, 4 pages x 30 rows each, capped by
   `MAX_HIRIST_QUERIES`. The adapter keeps company, city, experience band, skills
   and salary in the description and uses `createdTimeMs` for the posted date.
 - **Cutshort** has no query API, but each category page is server-rendered with
@@ -351,14 +351,14 @@ API key is required.
 | `SEARCH_TERMS_FILE` | `data/search_terms.csv` | The search matrix CSV. |
 | `TITLES` | see the matrix above | Title keywords. Used only when the matrix CSV is missing. |
 | `LOCATIONS` | `India,Bangalore,Bengaluru,Hyderabad,Pune,Chennai,Indore,Remote` | Location keywords. Used only when the matrix CSV is missing. |
-| `MAX_BOARDS_PER_SITE` | `30` | Cap on boards scraped per site. |
+| `MAX_BOARDS_PER_SITE` | `200` | Cap on boards scraped per site. |
 | `DATA_DIR` | `data` | Folder for the script's state files. |
 | `BOARDS_FILE` | `data/boards.csv` | Board cache location. |
 | `OUT_DIR` | `out/results` | Output directory. |
 | `RUN_HISTORY_FILE` | `data/run_history.json` | Previous run timings used by the ETA. |
 | `REQUEST_DELAY` | `1.0` | Seconds between HTTP requests to the same host. Each host has its own clock, so workers on different boards never queue behind each other. |
 | `HTTP_TIMEOUT` | `40` | Per-request timeout in seconds. |
-| `SCRAPE_WORKERS` | `16` | Boards/requests fetched concurrently. |
+| `SCRAPE_WORKERS` | `32` | Boards/requests fetched concurrently. |
 | `PROXY_URL` | - | Optional HTTP/SOCKS proxy. |
 | `USER_AGENT` | Chrome UA | Override the user agent. |
 | `REQUIRE_LOCATION_MATCH` | `1` | Set to `0` to keep jobs with no location match. |
@@ -368,28 +368,27 @@ API key is required.
 | `USE_STATE_DB` | `1` | Set to `0` to disable the seen-jobs delta (`NEW THIS RUN`, `new_jobs-*.csv`). |
 | `SUPPRESS_REPOSTS` | `1` | Set to `0` to keep roles a company relists under a new job id. |
 | `SEEDS_DIR` | `data/seeds` | Folder of seed board packs (`*.csv`) merged with `boards.csv`. |
-| `BOARD_DELAY` | `0.35` | Base seconds between requests to non-sensitive board hosts. |
-| `BOARD_JITTER` | `0.15` | Random extra seconds added per board request. |
+| `BOARD_DELAY` | `0.2` | Base seconds between requests to non-sensitive board hosts. |
+| `BOARD_JITTER` | `0.1` | Random extra seconds added per board request. |
 | `DELAY_JITTER` | `0.25` | Random extra seconds added per sensitive-host request (LinkedIn, Naukri, Indeed). |
-| `MAX_SMARTRECRUITERS_DETAILS` | `40` | SmartRecruiters detail fetches per board (descriptions live on the detail endpoint). |
-| `MAX_FEED_JOBS` | `300` | Cap on entries read from one remote-job feed. |
+| `MAX_SMARTRECRUITERS_DETAILS` | `100` | SmartRecruiters detail fetches per board (descriptions live on the detail endpoint). |
+| `MAX_FEED_JOBS` | `1000` | Cap on entries read from one remote-job feed. |
 | `MAX_JIBE_JOBS` | `500` | Cap on rows read from one Jibe career site. |
 | `MAX_BINARY_DETAILS` | `20` | Cap on Binary per-form detail pages fetched for description and posted date. |
-| `MAX_INTERNSHALA_QUERIES` | `6` | Cap on Internshala keyword listing pages fetched per run. |
-| `MAX_HIRIST_QUERIES` | `6` | Cap on Hirist keyword queries (30 rows each) per run. |
-| `MAX_CUTSHORT_PAGES` | `3` | Cap on Cutshort category pages (50 jobs each) per run. |
+| `MAX_INTERNSHALA_QUERIES` | `15` | Cap on Internshala keyword listing pages fetched per run. |
+| `MAX_HIRIST_QUERIES` | `15` | Cap on Hirist keyword queries (4 pages x 30 rows each) per run. |
+| `MAX_CUTSHORT_PAGES` | `8` | Cap on Cutshort category pages (50 jobs each) per run. |
 | `PERSIST_BOARDS` | `1` | Set to `0` to stop writing `boards.csv`. |
-| `MAX_WORKDAY_DETAILS` | `60` | Max Workday job detail fetches per board. |
+| `MAX_WORKDAY_DETAILS` | `150` | Max Workday job detail fetches per board. |
 | `WORKDAY_TERMS` | 9 short tokens (`AI`, `Machine Learning`, ...) | Workday search terms. Workday's search is fuzzy, so short tokens cover more than the full title list for a fraction of the requests. |
 | `MAX_AGE_DAYS` | `14` | Drop board postings older than this many days. `0` disables it. |
 | `USE_RAW_CACHE` | `1` | Replay cached board responses instead of re-fetching. |
-| `RAW_CACHE_HOURS` | `24` | How long a cached board response stays valid. |
+| `RAW_CACHE_HOURS` | `6` | How long a cached board response stays valid. |
 | `ROBOTS_CHECK` | `1` | Advisory `robots.txt` check; reports findings, never blocks. |
 | `SKIP_SENIOR` | `1` | Drop Senior / Lead / Mid-Level rows. |
 | `MAX_YEARS` | `2` | Drop postings that ask for more than this many years. Ranges count by their upper bound, so `2-5 years` is treated as 5. |
 | `DESCRIPTION_LIMIT` | `800` | Characters of description kept per row. |
 | `SITES` | all twenty | Restrict to `greenhouse,lever,ashby,workday,smartrecruiters,workable,recruitee,teamtailor,breezy,jibe,binary,remotive,remoteok,arbeitnow,weworkremotely,himalayas,internshala,hirist,cutshort,jobfound`. |
-| `MAX_BOARDS_PER_SITE` | `30` | Cap on boards scraped per site. |
 
 ## Run
 
@@ -412,7 +411,7 @@ python main.py --out out --delay 2
 ### Raw response cache
 
 Board listings rarely change within a day, so every board response is written to
-`data/raw_cache/` and replayed for `RAW_CACHE_HOURS` (default 24). A second run
+`data/raw_cache/` and replayed for `RAW_CACHE_HOURS` (default 6). A second run
 within that window skips the HTTP requests entirely — a full 200-board run drops
 from about 8 minutes to about 1.5. A parsing fix can be replayed over the same
 data without re-scraping. Use `--no-raw-cache` to force fresh fetches, or delete
