@@ -154,10 +154,48 @@ class SeniorityFilterTests(unittest.TestCase):
         self.assertIsNotNone(main.EXCLUDE_TITLE_RE.search("Data Annotator"))
         self.assertIsNone(main.EXCLUDE_TITLE_RE.search("Research Engineer, AI Evaluations"))
 
+    def test_non_technical_ai_titles_are_excluded(self):
+        for title in (
+            "AI Video Editor",
+            "AI Content Creator",
+            "SEO & GEO Specialist - AI Search Optimization",
+            "Business Development Executive - IT & AI Services",
+            "AI And Robotics Trainer",
+            "Videographer Cum AI Creator",
+            "AI Content, Community And Marketing",
+        ):
+            self.assertIsNotNone(main.EXCLUDE_TITLE_RE.search(title), title)
+
+    def test_bare_ai_only_matches_technical_titles(self):
+        self.assertTrue(main.title_matches("AI Engineer", "AI"))
+        self.assertTrue(main.title_matches("Applied AI Scientist", "AI"))
+        self.assertTrue(main.title_matches("AI/ML Engineer", "AI"))
+        self.assertTrue(main.title_matches("AI/ML", "AI"))
+        self.assertFalse(main.title_matches("AI Video Editor", "AI"))
+        self.assertFalse(main.title_matches("AI Content Creator", "AI"))
+        self.assertFalse(main.title_matches("AI And Robotics Trainer", "AI"))
+        # Named engineering keywords are not subject to the weak guard.
+        self.assertTrue(main.title_matches("AI Engineer, Video Team", "AI Engineer"))
+
     def test_detect_level(self):
         self.assertEqual(main.detect_level("Senior Data Scientist", ""), "Senior")
         self.assertEqual(main.detect_level("Data Science Intern", ""), "Intern")
         self.assertEqual(main.detect_level("Machine Learning Engineer", ""), main.LEVEL_NONE)
+
+    def test_detect_level_from_experience_band(self):
+        self.assertEqual(
+            main.detect_level("Software Engineer", "0-2 years of experience"),
+            "Entry Level",
+        )
+        self.assertEqual(
+            main.detect_level("Software Engineer", "1-3 yrs experience"),
+            "Junior",
+        )
+        # A higher band must not be misread as entry level.
+        self.assertEqual(
+            main.detect_level("Software Engineer", "5+ years of experience"),
+            main.LEVEL_NONE,
+        )
 
 
 class LocationTests(unittest.TestCase):

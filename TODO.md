@@ -2,6 +2,19 @@
 
 ## Done
 
+- [x] **Title relevance** - weak `AI`/`ML` guard plus negative title filters drop
+      `AI Video Editor`, `AI Content Creator`, SEO/BD/trainer rows without losing
+      `AI Engineer`, `AI/ML` or `AI Agent Development`
+- [x] **Query-title priority** - keyword sources (Internshala, Hirist, Cutshort)
+      search software/data-engineering titles first via `QUERY_TITLES` instead of
+      spending the whole budget on the AI/DS head of the matrix
+- [x] **Kept-yield board ordering** - boards that produced a kept posting in the
+      last 30 days outrank raw-volume boards; currently-failing boards sink
+- [x] **Experience-band levels** - descriptions stating `0-2 years` / `1-3 yrs`
+      now resolve to Entry Level / Junior
+- [x] **Stale score keeps order** - floored decay instead of a flat 10.0 tie
+- [x] **Visa heuristic hardening** - hedged refusals (`unable to sponsor`,
+      `not guaranteed`, `not for every role`) and EEO boilerplate are rejected
 - [x] Greenhouse adapter (`boards-api.greenhouse.io`) with `content=true` descriptions
 - [x] Lever adapter (`api.lever.co/v0/postings/{board}`)
 - [x] Ashby adapter (`api.ashbyhq.com/posting-api/job-board/{board}`)
@@ -85,6 +98,10 @@
       and global-remote rows unless the posting proves India (country, Indian
       city, `India` in the raw location, or an `IN` hint); `--no-india-only`
       restores the old behaviour
+- [x] **Opt-in US visa-friendly output** - `US_VISA_FRIENDLY=1` (or
+      `--us-visa-friendly`) keeps US roles whose text signals sponsorship /
+      H-1B / OPT / CPT, while explicit "no sponsorship" or citizenship-only
+      language still drops them; tagged `US (visa-friendly)`
 - [x] **Tier 3.1 seen-jobs delta** - `data/state.db` stores a fingerprint per
       posting; `NEW THIS RUN` column, `new_jobs-<ts>.csv`, workbook
       `New This Run` sheet, and `seen/new/changed/closed/reopened` counters.
@@ -183,8 +200,10 @@
       parsed-board/HTTP caches (only changed payloads are re-parsed).
 - [ ] **Scheduling** - a daily run that diffs against the previous day and
       emails or notifies only new postings.
-- [ ] **Deduplicate across boards** by title + company fingerprint, since
-      Ashby/Greenhouse/Workday employers often mirror each other.
+- [x] **Deduplicate across boards** by title + company fingerprint - the
+      `job_content` table remembers the first posting per company+title, so
+      relists under a new job id (common on Internshala foundations) and
+      mirrored board rows are hidden after their first appearance.
 
 ## Ops
 

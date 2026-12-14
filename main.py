@@ -69,10 +69,15 @@ from rich.progress import (
 from rich.table import Table
 from urllib3.util.retry import Retry
 
-from cache_db import JobSyncResult, StateStore, job_fingerprint
+from cache_db import (
+    JobSyncResult,
+    StateStore,
+    content_key,
+    job_fingerprint,
+)
 from scoring import DEFAULT_WEIGHTS, score_job
 
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 
 # --------------------------------------------------------------------------- #
 # Seed board list - verified working boards.  boards.csv is created from this
@@ -209,6 +214,34 @@ DEFAULT_TITLES = [
     "Solutions Architect",
 ]
 
+# Query order for keyword-driven India boards (Internshala, Hirist, Cutshort).
+# Those sources only search the first ``max_*_queries`` terms, so software and
+# data-engineering titles must come first instead of the AI/DS head of the
+# search matrix, otherwise "AI" burns the whole budget and "Software Engineer"
+# is never requested.
+QUERY_TITLES = [
+    "Software Engineer",
+    "Software Developer",
+    "Full Stack Developer",
+    "Backend Developer",
+    "Backend Engineer",
+    "Frontend Developer",
+    "Python Developer",
+    "Data Engineer",
+    "Data Analyst",
+    "Data Scientist",
+    "Machine Learning Engineer",
+    "AI Engineer",
+    "ML Engineer",
+    "Analytics Engineer",
+    "Business Intelligence",
+    "Cloud Engineer",
+    "DevOps Engineer",
+    "Site Reliability Engineer",
+    "QA Engineer",
+    "Java Developer",
+]
+
 DEFAULT_LOCATIONS = [
     "India",
     "Bangalore",
@@ -323,11 +356,19 @@ TITLE_LEVEL_RULES: list[tuple[str, str]] = [
 ]
 
 # Stricter set for descriptions - "graduate" / "associate" are too noisy there.
+# The experience-band rules catch postings whose title carries no level word
+# but whose text states the years ("0-2 years", "1-3 yrs"), which is how most
+# India-board descriptions are written.
+_YEAR_SEP = r"[-\u2013\u2014\u2012\u2212\ufffd]"
 DESC_LEVEL_RULES: list[tuple[str, str]] = [
     ("Intern", r"\b(intern|internship|trainee|apprentice|co-?op)\b"),
     ("Graduate", r"\b(new grad|new grads|recent graduate|recently graduated)\b"),
-    ("Junior", r"\b(junior|jr\.?)\b"),
-    ("Entry Level", r"\b(entry[- ]level|fresher)\b"),
+    ("Junior", rf"\b(?:junior|jr\.?|1\s*{_YEAR_SEP}\s*3)\s*(?:years?|yrs?)?\b"),
+    (
+        "Entry Level",
+        rf"\b(?:entry[- ]level|fresher|no prior experience|"
+        rf"0\s*{_YEAR_SEP}\s*[12])\s*(?:years?|yrs?)?\b",
+    ),
 ]
 
 LEVEL_NONE = "Unspecified"
@@ -345,7 +386,28 @@ EXCLUDE_TITLE_RE = re.compile(
     # Gig work: AI-training / labelling projects are freelance contracts, not
     # the entry-level engineering roles this scraper is for.
     r"|\b(freelance|ai trainer\w*|language specialist|annotator|annotation|"
-    r"transcriber|transcription|proofread\w*)\b",
+    r"transcriber|transcription|proofread\w*)\b"
+    # Content / creative / marketing / admin roles that ride a broad "AI"
+    # keyword ("AI Video Editor", "AI Content Creator", "SEO & GEO Specialist")
+    # but are not the engineering or data jobs this scraper targets.
+    r"|\b(content|copywriter|copywriting|writer|editor|videographer|filmmaking|"
+    r"video (?:creator|production|content|editing)|"
+    r"social media|seo|marketing|growth hack\w*|brand|graphic|designer|"
+    r"community manager|business development|data entry|back office|"
+    r"computer operator|operations executive|teacher|tutor|trainer\w*)\b",
+    re.IGNORECASE,
+)
+
+# A bare "AI" or "ML" in a title is a weak signal: it also matches
+# "AI Video Editor", "AI Content Creator" and "AI Trainer".  A weak keyword
+# only counts when the title also carries a technical role word.
+WEAK_TITLE_KEYWORDS = {"ai", "ml"}
+TECH_TITLE_RE = re.compile(
+    r"\b(engineer\w*|developer|scientist|analyst|intern\w*|researcher|research|"
+    r"software|architect\w*|programmer|data|platform|systems?|mlops|llmops|"
+    r"devops|sre|development|automation|agent\w*|programming|coding)\b"
+    # "AI/ML", "AI & ML" and "ML/AI" are unambiguous even without a suffix.
+    r"|\b(?:ai|ml)\s*[/&]\s*(?:ai|ml)\b",
     re.IGNORECASE,
 )
 
@@ -513,6 +575,49 @@ US_LOCATION_RE = re.compile(
     r"\b(united states|u\.?s\.?a\.?|usa|america|u\.?s\.?)\b"
     rf"|,\s*(?:{'|'.join(US_STATE_CODES)})\b"
     rf"|\b(?:{'|'.join(re.escape(city) for city in US_CITY_NAMES)})\b",
+    re.IGNORECASE,
+)
+
+# Visa-friendly signals are matched against title+description.  "No sponsorship"
+# style phrases are treated as hard negatives so we don't surface roles that
+# explicitly refuse sponsorship.
+VISA_POSITIVE_RE = re.compile(
+    r"\b(?:visa sponsorship|sponsor(?:ship|ed|ing)?(?:\s+\w+){0,3}\s+visa|"
+    r"h[- ]?1b|h1[- ]?b|stem\s*opt|f[- ]?1\b|"
+    r"work authorization sponsorship|willing to sponsor|"
+    r"open to sponsorship|sponsorship available|"
+    r"relocation(?:\s+and)?\s+visa|visa support)\b",
+    re.IGNORECASE,
+)
+# OPT/CPT are student-visa terms, but lowercase "opt" is an ordinary word, so
+# match the acronyms case-sensitively to avoid "opt for..." false positives.
+VISA_STUDENT_RE = re.compile(r"\b(?:OPT|CPT)\b")
+VISA_NEGATIVE_RE = re.compile(
+    r"\b(?:no\s+(?:visa\s+)?sponsorship|not\s+(?:able|eligible)\s+to\s+sponsor|"
+    r"aren'?t\s+able\s+to\s+(?:successfully\s+)?sponsor|"
+    r"unable\s+to\s+(?:successfully\s+)?sponsor|"
+    r"unable\s+to\s+(?:provide|offer|support)\b[^.\n]{0,40}sponsorship|"
+    r"not\s+(?:provide|offer)\b[^.\n]{0,40}sponsorship|"
+    r"(?:will|can)not\s+sponsor|cannot\s+sponsor|does\s+not\s+sponsor|"
+    r"visas?\s+(?:will|can)\s+not\s+be\s+sponsored|"
+    r"without\s+(?:the\s+need\s+for\s+)?sponsorship|"
+    r"sponsorship\s+(?:is|will)\s+not|"
+    r"sponsorship\s+(?:is\s+)?not\s+(?:available|provided|offered|guaranteed)|"
+    r"(?:visa\s+)?sponsorship[^.\n]{0,40}not\s+guaranteed|"
+    r"not\s+guaranteed[^.\n]{0,40}(?:visa\s+)?sponsorship|"
+    # "we do sponsor visas, however we aren't able to ... for every role"
+    r"sponsor\w*[^.\n]{0,50}for\s+(?:every\s+(?:role|candidate)|certain\s+roles)|"
+    r"prioriti[sz]ing\s+applicants[^.\n]{0,160}sponsorship|"
+    r"must\s+be\s+authorized\s+to\s+work\s+in\s+the\s+(?:u\.?s\.?|united states)\s+without\s+sponsorship|"
+    r"us\s+citizens?\s+only|u\.?s\.?\s+citizens?\s+only|"
+    r"security\s+clearance\s+required|must\s+be\s+a\s+us\s+citizen)\b",
+    re.IGNORECASE,
+)
+# A positive that sits inside an equal-opportunity / EEO paragraph is generic
+# boilerplate, not a promise of sponsorship for this role.
+VISA_BOILERPLATE_RE = re.compile(
+    r"equal opportunity|affirmative action|discriminat|regardless of|"
+    r"all qualified applicants",
     re.IGNORECASE,
 )
 
@@ -754,6 +859,20 @@ def matches_keyword(text: str, keyword: str, prefix: bool = False) -> bool:
     return bool(re.search(pattern, text, re.IGNORECASE))
 
 
+def title_matches(text: str, keyword: str) -> bool:
+    """Title keyword match that guards the weak ``AI`` / ``ML`` keywords.
+
+    ``matches_keyword`` is still used for locations where a bare token is the
+    right thing to match.  Titles are stricter: "AI" only counts when the title
+    also names a technical role, so "AI Video Editor" no longer passes.
+    """
+    if not matches_keyword(text, keyword):
+        return False
+    if keyword.strip().lower() in WEAK_TITLE_KEYWORDS:
+        return bool(TECH_TITLE_RE.search(text or ""))
+    return True
+
+
 class KeywordMatcher:
     """Pre-compiled keyword list, used where the same terms are tested a lot.
 
@@ -864,17 +983,54 @@ def is_india_location(
     return False
 
 
+def is_us_location(country: str, raw: str, *hints: str) -> bool:
+    """True when a posting is clearly in the United States."""
+    if (country or "").strip().lower() in {"united states", "usa", "us"}:
+        return True
+    if US_LOCATION_RE.search(raw or ""):
+        return True
+    for hint in hints:
+        text = (hint or "").strip().lower()
+        if text == "us":
+            return True
+    return False
+
+
+def is_visa_friendly_job(job: Job) -> bool:
+    """Heuristic: US roles that mention sponsorship/OPT/CPT without refusing it.
+
+    This is text-based and intentionally conservative: a positive signal is
+    required, any explicit "no sponsorship"/citizenship-only/hedged language
+    ("unable to sponsor", "not guaranteed", "for every role") wins as a
+    negative, and a signal that only appears inside EEO boilerplate is ignored.
+    """
+    haystack = f"{job.title or ''}\n{job.description or ''}\n{job.location_raw or ''}"
+    if VISA_NEGATIVE_RE.search(haystack):
+        return False
+    for pattern in (VISA_POSITIVE_RE, VISA_STUDENT_RE):
+        for match in pattern.finditer(haystack):
+            window = haystack[max(0, match.start() - 300): match.end() + 300]
+            if VISA_BOILERPLATE_RE.search(window):
+                continue
+            return True
+    return False
+
+
 # --------------------------------------------------------------------------- #
 # Config
 # --------------------------------------------------------------------------- #
 @dataclass
 class Config:
     titles: list[str] = field(default_factory=lambda: list(DEFAULT_TITLES))
+    # Terms used to drive keyword-search sources.  Kept separate from
+    # ``titles`` so the matrix stays broad for filtering while the limited
+    # per-source query budget is spent on the highest-yield roles first.
+    query_titles: list[str] = field(default_factory=lambda: list(QUERY_TITLES))
     locations: list[str] = field(default_factory=lambda: list(DEFAULT_LOCATIONS))
     run_history_file: Path = Path("data/run_history.json")
     search_terms_file: Path = Path("data/search_terms.csv")
     matrix: SearchMatrix | None = None
-    max_boards_per_site: int = 30
+    max_boards_per_site: int = 200
     boards_file: Path = Path("data/boards.csv")
     # Curated seed packs (data/seeds/*.csv) are merged into the board list on
     # every run, so coverage grows without spending search credits.
@@ -885,17 +1041,21 @@ class Config:
     # the previous runs and can emit only the new postings.
     state_db_file: Path = Path("data/state.db")
     use_state_db: bool = True
+    # Foundations relist the same role under a fresh job id to stay on the
+    # board's front page.  The state store remembers the first posting per
+    # company+title, so later relists are dropped from every output.
+    suppress_reposts: bool = True
     delay: float = 1.0
     # Board APIs are cheap and tolerant, so they get a shorter polite delay than
     # repost hosts such as LinkedIn and Naukri.
-    board_delay: float = 0.35
-    board_jitter: float = 0.15
+    board_delay: float = 0.2
+    board_jitter: float = 0.1
     delay_jitter: float = 0.25
     timeout: int = 40
     # Number of boards/requests fetched concurrently.  The delay is applied per
     # host, so more workers means more distinct boards in flight rather than
     # hammering one host.
-    workers: int = 16
+    workers: int = 32
     user_agent: str = (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
@@ -907,17 +1067,22 @@ class Config:
     # remote rows are dropped even though they would otherwise pass the
     # location keyword match.
     india_only: bool = True
+    # Opt-in: also keep US roles that look visa-friendly (sponsorship/OPT/CPT
+    # signals in the text, and no explicit "no sponsorship" / citizenship-only
+    # block).  Only meaningful when india_only is on; with --no-india-only the
+    # normal location rules apply.
+    us_visa_friendly: bool = False
     persist_boards: bool = True
-    max_workday_details: int = 60
+    max_workday_details: int = 150
     # SmartRecruiters exposes descriptions only on the per-posting endpoint, so
     # details are fetched for title-matched rows only, up to this cap.
-    max_smartrecruiters_details: int = 40
+    max_smartrecruiters_details: int = 100
     # Binary's public page lists every form, but the description and posted
     # timestamp live on the per-form page.  Fetch details up to this cap.
     max_binary_details: int = 20
     # Safety cap on a single remote-job feed (all of them paginate or return a
     # few hundred entries at most).
-    max_feed_jobs: int = 300
+    max_feed_jobs: int = 1000
     # Jibe career sites (jobs.company.com) return the whole board from
     # /api/jobs in 100-row pages.  Cap the rows so one large board cannot
     # dominate a run.  India-only runs narrow the request to ?country=India
@@ -925,12 +1090,12 @@ class Config:
     max_jibe_jobs: int = 500
     # Internshala is fetched per title keyword (internships + jobs).  Cap the
     # number of keywords so the HTML scrape stays small and polite.
-    max_internshala_queries: int = 6
+    max_internshala_queries: int = 15
     # Hirist is queried per title keyword (30 rows per query).
-    max_hirist_queries: int = 6
+    max_hirist_queries: int = 15
     # Cutshort renders 50 jobs per category page (~1.2 MB each).  Cap the
     # number of category pages fetched.
-    max_cutshort_pages: int = 3
+    max_cutshort_pages: int = 8
     # Workday's search is fuzzy, so short tokens cover the same ground as the
     # full title list for a fraction of the requests.
     workday_terms: list[str] = field(default_factory=lambda: [
@@ -952,7 +1117,7 @@ class Config:
     # Raw board responses are cached on disk so a re-run can re-parse without
     # re-scraping every board.
     raw_cache_dir: Path = Path("data/raw_cache")
-    raw_cache_hours: int = 24
+    raw_cache_hours: int = 6
     use_raw_cache: bool = True
     # Advisory robots.txt check; findings are reported, never enforced.
     robots_check: bool = True
@@ -1013,6 +1178,9 @@ class Config:
         cfg.use_state_db = env_get("USE_STATE_DB", "1", env_values).lower() not in (
             "0", "false", "no",
         )
+        cfg.suppress_reposts = env_get(
+            "SUPPRESS_REPOSTS", "1", env_values
+        ).lower() not in ("0", "false", "no")
         cfg.out_dir = Path(env_get("OUT_DIR", str(cfg.out_dir), env_values))
         cfg.delay = float(env_get("REQUEST_DELAY", str(cfg.delay), env_values))
         cfg.board_delay = float(
@@ -1036,6 +1204,9 @@ class Config:
         cfg.india_only = env_get("INDIA_ONLY", "1", env_values).lower() not in (
             "0", "false", "no",
         )
+        cfg.us_visa_friendly = env_get(
+            "US_VISA_FRIENDLY", "0", env_values
+        ).lower() in ("1", "true", "yes")
         cfg.persist_boards = env_get("PERSIST_BOARDS", "1", env_values).lower() not in (
             "0", "false", "no",
         )
@@ -1125,6 +1296,9 @@ class Config:
         # CLI overrides
         if getattr(args, "titles", None):
             cfg.titles = split_list(args.titles)
+            # An explicit --titles list should also drive the keyword-search
+            # sources, otherwise the default query order would ignore it.
+            cfg.query_titles = list(cfg.titles)
             cfg.matrix = None
         if getattr(args, "locations", None):
             cfg.locations = split_list(args.locations)
@@ -1145,8 +1319,12 @@ class Config:
             cfg.use_raw_cache = False
         if getattr(args, "no_state_db", False):
             cfg.use_state_db = False
+        if getattr(args, "keep_reposts", False):
+            cfg.suppress_reposts = False
         if getattr(args, "no_india_only", False):
             cfg.india_only = False
+        if getattr(args, "us_visa_friendly", False):
+            cfg.us_visa_friendly = True
         if getattr(args, "no_robots_check", False):
             cfg.robots_check = False
         if getattr(args, "quick", False):
@@ -1419,6 +1597,10 @@ class Job:
             "NEW THIS RUN": "1" if self.is_new else "",
             "DESCRIPTION": self.description,
         }
+
+    def content_key(self) -> str:
+        """Company+title identity, independent of the board's rotating id."""
+        return content_key(self.company, self.title)
 
     def content_hash(self) -> str:
         """Stable hash of the fields that matter for change detection."""
@@ -1696,6 +1878,9 @@ def load_boards_file(path: Path, cfg: Config) -> dict[str, list[str]]:
     for site, seeds in SEED_BOARDS.items():
         for seed in seeds:
             add(site, seed)
+    for site, seeds in EXTRA_SEED_BOARDS.items():
+        for seed in seeds:
+            add(site, seed)
     if path.is_file():
         # utf-8-sig so a BOM written by another tool does not hide the header.
         with path.open("r", encoding="utf-8-sig", newline="") as handle:
@@ -1897,7 +2082,7 @@ def fetch_smartrecruiters(client: Client, board: str, cfg: Config) -> list[Job]:
     postings = data.get("content") or []
 
     def title_related(title: str) -> bool:
-        return any(matches_keyword(title, keyword) for keyword in cfg.titles)
+        return any(title_matches(title, keyword) for keyword in cfg.titles)
 
     targets = [item for item in postings if title_related(item.get("name", "") or "")]
     targets = targets[: cfg.max_smartrecruiters_details]
@@ -2489,11 +2674,28 @@ def fetch_jibe(client: Client, board: str, cfg: Config) -> list[Job]:
     # Ask the API for one country up front when the run is India-only.  The
     # per-row location filter runs later anyway, but narrowing the request
     # means the row cap cannot cut Indian roles off a large global board.
-    country_query = "&country=India" if cfg.india_only else ""
-    raw, error = collect(country_query)
-    if error and country_query:
-        # A tenant that ignores ?country= should still be scraped normally.
-        raw, error = collect("")
+    queries = ["&country=India"] if cfg.india_only else [""]
+    # US visa-friendly mode needs US rows too, so after the India pass add an
+    # unfiltered pass and merge the two by req_id/slug.
+    if cfg.india_only and cfg.us_visa_friendly:
+        queries.append("")
+    raw: list[dict[str, Any]] = []
+    merged_keys: set[str] = set()
+    error = ""
+    for query in queries:
+        batch, batch_error = collect(query)
+        if batch_error and query:
+            # A tenant that ignores ?country= should still be scraped normally.
+            batch, batch_error = collect("")
+        if batch_error and not batch:
+            error = batch_error
+        for body in batch:
+            key = str(body.get("req_id") or body.get("slug") or "")
+            if key and key in merged_keys:
+                continue
+            if key:
+                merged_keys.add(key)
+            raw.append(body)
     if error and not raw:
         print(f"    [jibe] {host}: {error}")
 
@@ -2619,7 +2821,7 @@ def fetch_workday(client: Client, board: str, cfg: Config) -> list[Job]:
     # Only pay for a detail request when the listing title already matches a
     # target keyword - the final filter would drop the rest anyway.
     def title_related(title: str) -> bool:
-        return any(matches_keyword(title, keyword, False) for keyword in cfg.titles)
+        return any(title_matches(title, keyword) for keyword in cfg.titles)
 
     stamp = now_utc()
     stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
@@ -3087,6 +3289,10 @@ INTERNSHALA_BASE = "https://internshala.com"
 # Keyword listing pages are server-rendered and allowed by robots.txt.  Query
 # strings are disallowed (`/*?*`), so pagination is deliberately not followed.
 INTERNSHALA_LISTING_URL = INTERNSHALA_BASE + "/jobs/keywords-{slug}"
+INTERNSHALA_LISTINGS = (
+    INTERNSHALA_LISTING_URL,
+    INTERNSHALA_BASE + "/internships/keywords-{slug}",
+)
 
 
 def _internshala_slug(term: str) -> str:
@@ -3110,18 +3316,18 @@ def fetch_internshala(
     del board
     cfg = cfg or client.cfg
     terms = list(
-        dict.fromkeys(term for term in cfg.titles if term)
+        dict.fromkeys(term for term in (cfg.query_titles or cfg.titles) if term)
     )[: max(1, cfg.max_internshala_queries)]
     stamp = now_utc()
     stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
     jobs: list[Job] = []
     seen_ids: set[str] = set()
 
-    for term in terms:
+    for term, listing in [(t, l) for t in terms for l in INTERNSHALA_LISTINGS]:
         slug = _internshala_slug(term)
         if not slug:
             continue
-        url = INTERNSHALA_LISTING_URL.format(slug=slug)
+        url = listing.format(slug=slug)
         try:
             body = client.get_text(url)
         except Exception as exc:  # noqa: BLE001
@@ -3207,6 +3413,7 @@ def fetch_internshala(
 # --------------------------------------------------------------------------- #
 HIRIST_API_URL = "https://gladiator.hirist.tech/job/search"
 HIRIST_PAGE_SIZE = 30
+HIRIST_PAGES = 4
 
 CUTSHORT_LISTING_URL = "https://cutshort.io/jobs/{slug}"
 
@@ -3224,17 +3431,17 @@ def fetch_hirist(
     del board
     cfg = cfg or client.cfg
     terms = list(
-        dict.fromkeys(term for term in cfg.titles if term)
+        dict.fromkeys(term for term in (cfg.query_titles or cfg.titles) if term)
     )[: max(1, cfg.max_hirist_queries)]
     stamp = now_utc()
     stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
     jobs: list[Job] = []
     seen_ids: set[str] = set()
 
-    for term in terms:
+    for term, page in [(t, p) for t in terms for p in range(HIRIST_PAGES)]:
         url = (
             f"{HIRIST_API_URL}?query={quote(term)}"
-            f"&page=0&size={HIRIST_PAGE_SIZE}"
+            f"&page={page}&size={HIRIST_PAGE_SIZE}"
         )
         try:
             data = client.get_json(url)
@@ -3426,7 +3633,9 @@ def fetch_cutshort(
     """
     del board
     cfg = cfg or client.cfg
-    slugs = cutshort_slugs(cfg.titles, cfg.max_cutshort_pages)
+    slugs = cutshort_slugs(
+        cfg.query_titles or cfg.titles, cfg.max_cutshort_pages
+    )
     stamp = now_utc()
     stamp_utc, stamp_local = iso_utc(stamp), iso_local(stamp)
     jobs: list[Job] = []
@@ -3540,6 +3749,167 @@ def fetch_cutshort(
 
 
 
+
+
+# --------------------------------------------------------------------------- #
+# Board discovery (python main.py --discover)
+# --------------------------------------------------------------------------- #
+# Extra Workday tenants.  Some slugs may be wrong; board health disables dead
+# ones automatically after the first run.
+EXTRA_SEED_BOARDS: dict[str, list[str]] = {
+    "workday": [
+        "walmart.wd5.myworkdayjobs.com/WalmartExternal",
+        "target.wd5.myworkdayjobs.com/targetcareers",
+        "paypal.wd1.myworkdayjobs.com/jobs",
+        "mastercard.wd1.myworkdayjobs.com/CorporateCareers",
+        "dell.wd1.myworkdayjobs.com/External",
+        "wellsfargo.wd1.myworkdayjobs.com/WellsFargoJobs",
+        "blackrock.wd1.myworkdayjobs.com/BlackRock_Professional",
+        "autodesk.wd1.myworkdayjobs.com/Ext",
+        "workday.wd5.myworkdayjobs.com/Workday",
+        "zoom.wd5.myworkdayjobs.com/Zoom",
+    ],
+    "smartrecruiters": ["Visa", "BoschGroup"],
+}
+
+# Starter list written to data/companies.txt on first --discover.  Edit the
+# file to add your own targets, one company per line.
+DEFAULT_COMPANIES = [
+    "razorpay", "phonepe", "paytm", "cred", "groww", "zerodha", "meesho",
+    "flipkart", "swiggy", "zomato", "zepto", "ola", "myntra", "nykaa",
+    "lenskart", "urban company", "dream11", "sharechat", "dailyhunt", "inmobi",
+    "freshworks", "zoho", "postman", "browserstack", "chargebee", "clevertap",
+    "moengage", "webengage", "hasura", "juspay", "cashfree", "pine labs",
+    "slice", "jupiter", "navi", "mobikwik", "policybazaar", "upstox",
+    "smallcase", "coindcx", "unacademy", "byjus", "vedantu", "upgrad",
+    "physicswallah", "eruditus", "simplilearn", "cars24", "spinny", "cardekho",
+    "nobroker", "delhivery", "shiprocket", "rapido", "blinkit", "bigbasket",
+    "thoughtworks", "nagarro", "epam", "globallogic", "sigmoid", "fractal",
+    "tiger analytics", "latentview", "tredence", "quantiphi", "gramener",
+    "sarvam", "krutrim", "yellow ai", "gupshup", "haptik", "uniphore",
+    "observe ai", "skit", "glance", "mpl", "games24x7", "zupee", "pocket fm",
+    "apna", "databricks", "snowflake", "atlassian", "adobe", "nvidia", "intuit",
+    "thoughtspot", "zscaler", "nutanix", "druva", "icertis", "mindtickle",
+    "whatfix", "sprinklr", "rubrik", "cohesity", "confluent", "hashicorp",
+    "elastic", "mongodb", "datadog", "cloudflare", "twilio", "stripe",
+    "airbnb", "lyft", "doordash", "instacart", "robinhood", "coinbase",
+    "scale ai", "anthropic", "openai", "cohere", "mistral", "huggingface",
+    "weights and biases", "anyscale", "labelbox", "samsara", "gitlab", "vercel",
+    "figma", "canva", "notion", "airtable", "asana", "miro", "grammarly",
+    "wiz", "okta", "crowdstrike", "palantir", "toast", "affirm", "plaid",
+]
+
+DISCOVERY_SITES = ("greenhouse", "lever", "ashby", "workable", "smartrecruiters")
+
+
+def _discovery_url(site: str, slug: str) -> str:
+    quoted = quote(slug)
+    return {
+        "greenhouse": f"https://boards-api.greenhouse.io/v1/boards/{quoted}/jobs",
+        "lever": f"https://api.lever.co/v0/postings/{quoted}?limit=1",
+        "ashby": f"https://api.ashbyhq.com/posting-api/job-board/{quoted}",
+        "workable": f"https://apply.workable.com/api/v1/widget/accounts/{quoted}",
+        "smartrecruiters": (
+            f"https://api.smartrecruiters.com/v1/companies/{quoted}/postings?limit=1"
+        ),
+    }[site]
+
+
+def _discovery_has_jobs(site: str, data: Any) -> bool:
+    """A board only counts as found when it really lists jobs."""
+    if site == "lever":
+        return isinstance(data, list) and len(data) > 0
+    if not isinstance(data, dict):
+        return False
+    if site == "smartrecruiters":
+        return bool(data.get("content")) or int(data.get("totalFound") or 0) > 0
+    return bool(data.get("jobs"))
+
+
+def company_slugs(name: str) -> list[str]:
+    """Slug guesses for a company name ("Tiger Analytics" -> tigeranalytics, tiger-analytics)."""
+    words = re.sub(r"[^a-z0-9 ]+", " ", (name or "").lower()).split()
+    if not words:
+        return []
+    slugs = ["".join(words)]
+    if len(words) > 1:
+        slugs.append("-".join(words))
+    return [slug for slug in dict.fromkeys(slugs) if len(slug) >= 3]
+
+
+def load_company_names(path: Path) -> list[str]:
+    """Read data/companies.txt, writing the starter list the first time."""
+    if not path.is_file():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "# One company per line.  Used by: python main.py --discover\n"
+            + "\n".join(DEFAULT_COMPANIES)
+            + "\n",
+            encoding="utf-8",
+        )
+    names: list[str] = []
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if line and not line.startswith("#"):
+            names.append(line)
+    return list(dict.fromkeys(names))
+
+
+def discover_boards(
+    client: Client,
+    cfg: Config,
+    known: dict[str, list[str]],
+    names: list[str],
+) -> dict[str, list[str]]:
+    """Probe each company on every supported ATS and keep boards with jobs.
+
+    Run once with --discover; hits are saved to boards.csv, so later runs just
+    scrape them.  A short slug can match an unrelated company with the same
+    name, so skim data/boards.csv after the first run.
+    """
+    known_keys = {
+        (site, board.lower()) for site, items in known.items() for board in items
+    }
+    tasks: list[tuple[str, str]] = []
+    for name in names:
+        for slug in company_slugs(name):
+            for site in DISCOVERY_SITES:
+                if site not in cfg.sites:
+                    continue
+                variants = {slug}
+                if site == "smartrecruiters":
+                    variants.add(slug.capitalize())
+                for variant in sorted(variants):
+                    key = (site, variant.lower())
+                    if key in known_keys or key in AGGREGATOR_BOARDS:
+                        continue
+                    tasks.append((site, variant))
+
+    def probe(task: tuple[str, str]) -> tuple[str, str] | None:
+        site, slug = task
+        client.begin_board("discover", f"{site}/{slug}")
+        try:
+            data = client.get_json(_discovery_url(site, slug))
+        except Exception:  # noqa: BLE001 - a miss is the normal case
+            return None
+        return task if _discovery_has_jobs(site, data) else None
+
+    found: dict[str, list[str]] = {}
+    seen: set[tuple[str, str]] = set()
+    if not tasks:
+        return found
+    workers = max(1, min(cfg.workers, len(tasks)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for hit in pool.map(probe, tasks):
+            if not hit:
+                continue
+            site, slug = hit
+            key = (site, slug.lower())
+            if key in seen:
+                continue
+            seen.add(key)
+            found.setdefault(site, []).append(slug)
+    return found
 
 
 GOOGLE_HOST_SUFFIXES = (
@@ -3657,13 +4027,14 @@ def enrich_and_filter(jobs: list[Job], cfg: Config) -> tuple[list[Job], dict[str
         "no_location_match": 0,
         "us_location": 0,
         "non_india": 0,
+        "visa_friendly_us": 0,
         "too_senior": 0,
         "too_old": 0,
         "kept": 0,
     }
     kept: list[Job] = []
     for job in jobs:
-        title_hit = next((t for t in cfg.titles if matches_keyword(job.title, t)), "")
+        title_hit = next((t for t in cfg.titles if title_matches(job.title, t)), "")
         if not title_hit:
             stats["no_title_match"] += 1
             continue
@@ -3680,13 +4051,14 @@ def enrich_and_filter(jobs: list[Job], cfg: Config) -> tuple[list[Job], dict[str
         job.country = country
         job.city = city
         raw_location = job.location_raw or ""
-        if not INDIA_RE.search(raw_location) and (
-            country == "United States" or US_LOCATION_RE.search(raw_location)
-        ):
-            stats["us_location"] += 1
-            continue
+        us_location = is_us_location(
+            country,
+            raw_location,
+            getattr(job, "country_hint", "") or "",
+        )
         # Strict India-only gate.  Canada, the US and global remote roles are
         # dropped here even when the location keyword list would accept them.
+        # An explicit opt-in keeps US roles that look visa-friendly.
         india_proven = is_india_location(
             country,
             city,
@@ -3694,9 +4066,17 @@ def enrich_and_filter(jobs: list[Job], cfg: Config) -> tuple[list[Job], dict[str
             getattr(job, "country_hint", "") or "",
             getattr(job, "city_hint", "") or "",
         )
+        visa_friendly_us = False
         if cfg.india_only and not india_proven:
-            stats["non_india"] += 1
-            continue
+            if cfg.us_visa_friendly and us_location and is_visa_friendly_job(job):
+                visa_friendly_us = True
+                stats["visa_friendly_us"] += 1
+            else:
+                if us_location or country == "United States":
+                    stats["us_location"] += 1
+                else:
+                    stats["non_india"] += 1
+                continue
         # With a search matrix each title only accepts the locations that were
         # enabled for it; otherwise every title accepts every location.
         if cfg.matrix is not None:
@@ -3712,6 +4092,8 @@ def enrich_and_filter(jobs: list[Job], cfg: Config) -> tuple[list[Job], dict[str
             matches_keyword(loc, "india") for loc in allowed_locations
         ):
             location_hit = "India"
+        if not location_hit and visa_friendly_us:
+            location_hit = "US (visa-friendly)"
         if not location_hit:
             stats["no_location_match"] += 1
             if cfg.require_location_match:
@@ -3793,6 +4175,42 @@ def best_per_company(jobs: list[Job]) -> list[Job]:
     ]
 
 
+def drop_republished(jobs: list[Job], store: Any) -> tuple[list[Job], list[Job]]:
+    """Split out postings that reuse a company+title we have already seen.
+
+    Internshala gives a relisted role a fresh job id each time a foundation
+    reposts it, so the id-based fingerprint cannot spot the repeat.  The store
+    keeps the fingerprint of the first posting that owned each company+title
+    pair; a later row with the same pair but a different fingerprint is a
+    relist and is returned separately so the caller can hide it.
+    """
+    if store is None:
+        return jobs, []
+    owners = store.content_owners(
+        job.content_key() for job in jobs if job.content_key()
+    )
+    kept: list[Job] = []
+    dropped: list[Job] = []
+    for job in jobs:
+        key = job.content_key()
+        if key:
+            identity = job.fingerprint or job_fingerprint(
+                job.site,
+                job.job_id,
+                job.apply_url,
+                job.job_url,
+                job.title,
+                job.company,
+            )
+            job.fingerprint = identity
+            owner = owners.get(key)
+            if owner and owner != identity:
+                dropped.append(job)
+                continue
+        kept.append(job)
+    return kept, dropped
+
+
 def is_india_or_remote(country: str, location_raw: str) -> bool:
     """True for postings someone based in India could actually take.
 
@@ -3808,12 +4226,15 @@ def is_india_or_remote(country: str, location_raw: str) -> bool:
 def build_india_remote_dump(
     fetched_by_site: dict[str, list[Job]], cfg: Config
 ) -> list[Job]:
-    """Entry-level India / remote-India postings the title filter rejected.
+    """Entry-level India / remote-India (and opt-in US visa-friendly) postings.
 
     The main output needs the title to match a keyword.  A role such as
     "Fullstack Engineer, Pune" is still worth seeing, so it lands here instead
     - but only if it is entry level: senior, lead, mid-level and roles asking
     for more than ``MAX_YEARS`` are left out entirely.
+
+    When ``us_visa_friendly`` is enabled, US roles that look sponsorship-friendly
+    are included too, so a title the keyword list missed still surfaces.
     """
     candidates: list[Job] = []
     for jobs in fetched_by_site.values():
@@ -3822,12 +4243,26 @@ def build_india_remote_dump(
             hint = getattr(job, "country_hint", "") or ""
             # Cheap regex gate first: running the full country/city parser over
             # 20k+ postings would cost seconds for rows that cannot qualify.
-            if not (INDIA_RE.search(raw) or REMOTE_RE.search(raw) or INDIA_RE.search(hint)):
+            cheap_india = bool(
+                INDIA_RE.search(raw) or REMOTE_RE.search(raw) or INDIA_RE.search(hint)
+            )
+            cheap_us = cfg.us_visa_friendly and bool(
+                US_LOCATION_RE.search(raw)
+                or (hint or "").strip().lower() in {"us", "usa", "united states"}
+            )
+            if not cheap_india and not cheap_us:
                 continue
             country, city = parse_location(
                 raw, hint, getattr(job, "city_hint", "") or ""
             )
-            if not is_india_or_remote(country, raw):
+            india_ok = is_india_or_remote(country, raw)
+            us_visa_ok = (
+                cfg.us_visa_friendly
+                and not india_ok
+                and is_us_location(country, raw, hint)
+                and is_visa_friendly_job(job)
+            )
+            if not india_ok and not us_visa_ok:
                 continue
             # Same cutoff as enrich_and_filter, so the two cannot disagree.
             max_age = cfg.max_age_days_for(job.site)
@@ -3852,7 +4287,7 @@ def build_india_remote_dump(
             ):
                 continue
             # Anything whose title matches is already in the main list.
-            if any(matches_keyword(job.title, t) for t in cfg.titles):
+            if any(title_matches(job.title, t) for t in cfg.titles):
                 continue
             candidates.append(job)
     seen: set[str] = set()
@@ -4593,6 +5028,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Keep non-India remote rows (default is India-only output)",
     )
+    parser.add_argument(
+        "--us-visa-friendly",
+        action="store_true",
+        help="Also keep US roles whose text signals visa sponsorship/OPT/CPT (use with default India-only mode)",
+    )
     parser.add_argument("--max-boards", type=int, help="Max boards per site")
     parser.add_argument("--delay", type=float, help="Seconds between HTTP requests")
     parser.add_argument(
@@ -4609,11 +5049,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not diff against previous runs (no NEW flag, no new_jobs CSV)",
     )
     parser.add_argument(
+        "--keep-reposts",
+        action="store_true",
+        help="Keep roles a company relists under a new job id (default: hide them)",
+    )
+    parser.add_argument(
         "--no-robots-check",
         action="store_true",
         help="Skip the advisory robots.txt check",
     )
     parser.add_argument("--quick", action="store_true", help="Fast smoke test")
+    parser.add_argument(
+        "--discover",
+        action="store_true",
+        help=(
+            "Probe the companies in data/companies.txt on Greenhouse, Lever, "
+            "Ashby, Workable and SmartRecruiters, save live boards to boards.csv, "
+            "then scrape as usual (run once, then normal runs reuse them)"
+        ),
+    )
     parser.add_argument(
         "--check-boards",
         action="store_true",
@@ -4721,6 +5175,24 @@ def main(argv: list[str] | None = None) -> int:
         # Seed boards first, then the accumulated cache fills the remaining
         # budget.
         boards[site] = list(dict.fromkeys(boards[site]))
+    if getattr(args, "discover", False):
+        console.rule("[1/4] Discovering boards from companies.txt")
+        company_names = load_company_names(cfg.data_dir / "companies.txt")
+        discovered = discover_boards(client, cfg, boards, company_names)
+        added = 0
+        for site, found_boards in discovered.items():
+            bucket = boards.setdefault(site, [])
+            for found_board in found_boards:
+                if found_board not in bucket:
+                    bucket.append(found_board)
+                    added += 1
+        console.print(
+            f"    Checked {len(company_names)} companies, "
+            f"found {added} new live board(s): "
+            + (", ".join(
+                f"{s} +{len(b)}" for s, b in sorted(discovered.items())
+            ) or "none")
+        )
     if cfg.persist_boards:
         save_boards_file(cfg.boards_file, boards)
         console.print(
@@ -4794,8 +5266,6 @@ def main(argv: list[str] | None = None) -> int:
         # If it appeared in all of the last 3 runs we looked at consecutively
         # starting from most recent? Or simply appeared >=3 times in recent runs
         # and we need to enforce cooldown of >=2 runs - skip if seen in past 3 runs
-        if seen_count >= 3:
-            return True
         return False
 
     scrape_lists = {}
@@ -4945,6 +5415,9 @@ def main(argv: list[str] | None = None) -> int:
     # Everything India / remote-India that the strict filters threw away, kept
     # as a browsable CSV so a rejected role can still be reconsidered.
     wide_rows = build_india_remote_dump(fetched_by_site, cfg)
+    wide_reposts_hidden: list[Job] = []
+    if cfg.suppress_reposts and client.store is not None:
+        wide_rows, wide_reposts_hidden = drop_republished(wide_rows, client.store)
     score_and_sort(wide_rows)
 
     # 4. Write ---------------------------------------------------------------
@@ -4955,6 +5428,9 @@ def main(argv: list[str] | None = None) -> int:
         all_jobs.extend(per_site[site])
     all_jobs = score_and_sort(all_jobs)
     all_jobs = dedupe(all_jobs)
+    reposts_hidden: list[Job] = []
+    if cfg.suppress_reposts and client.store is not None:
+        all_jobs, reposts_hidden = drop_republished(all_jobs, client.store)
     all_jobs = best_per_company(all_jobs)
     score_and_sort(all_jobs)
 
@@ -4975,7 +5451,11 @@ def main(argv: list[str] | None = None) -> int:
     # --- Tier 3.1: persistent seen-jobs state + delta ---------------------- #
     # Harvest employer ATS links out of the rows we just scraped, so the next
     # run can scrape those boards directly (free coverage, no search credits).
-    harvested = harvest_boards_from_jobs(all_jobs, cfg, client.store)
+    harvested = harvest_boards_from_jobs(
+        [job for site_jobs in fetched_by_site.values() for job in site_jobs],
+        cfg,
+        client.store,
+    )
     for site, boards_found in harvested.items():
         bucket = boards.setdefault(site, [])
         for board in boards_found:
@@ -4998,6 +5478,15 @@ def main(argv: list[str] | None = None) -> int:
             sync_result = client.store.sync_jobs(
                 entries, scope, seen_at=iso_utc(started)
             )
+            # Remember the first posting behind every company+title pair so a
+            # relist under a fresh job id is recognised next run.  Hidden
+            # relists are logged too so repost_count reflects the churn.
+            client.store.record_content(entries, seen_at=iso_utc(started))
+            if reposts_hidden:
+                client.store.record_content(
+                    [job.state_entry() for job in reposts_hidden],
+                    seen_at=iso_utc(started),
+                )
         except Exception as exc:  # noqa: BLE001 - never lose the scrape over state
             print(f"    ! state store update failed: {exc}")
         new_fingerprints = set(sync_result.new)
@@ -5056,6 +5545,7 @@ def main(argv: list[str] | None = None) -> int:
         ("Location keywords", ", ".join(cfg.locations)),
         ("Require location match", str(cfg.require_location_match)),
         ("India only", str(cfg.india_only)),
+        ("US visa-friendly", str(cfg.us_visa_friendly)),
         ("HTTP requests made", str(client.request_count)),
         ("Boards scraped", str(board_count)),
         ("Boards file", str(cfg.boards_file.resolve())),
@@ -5080,6 +5570,10 @@ def main(argv: list[str] | None = None) -> int:
             str(cfg.state_db_file.resolve()) if state_db_enabled else "disabled",
         ),
         ("New this run", str(len(new_jobs))),
+        (
+            "Repeat posts hidden",
+            str(len(reposts_hidden) + len(wide_reposts_hidden)),
+        ),
         ("Jobs seen in state", str(sync_result.seen)),
         ("Jobs closed", str(len(sync_result.closed))),
         ("Jobs changed", str(len(sync_result.changed))),
@@ -5106,6 +5600,7 @@ def main(argv: list[str] | None = None) -> int:
             f"no_title_match={stats['no_title_match']}, "
             f"no_location_match={stats['no_location_match']}, "
             f"us_location={stats['us_location']}, "
+            f"visa_friendly_us={stats['visa_friendly_us']}, "
             f"non_india={stats['non_india']}, "
             f"too_senior={stats['too_senior']}, "
             f"too_old={stats['too_old']}"
@@ -5178,6 +5673,14 @@ def main(argv: list[str] | None = None) -> int:
                   str(total_duplicates), "", "", "", "", "", "",
                   f"{written.name}")
     console.print(table)
+    if cfg.us_visa_friendly:
+        visa_count = sum(
+            stats["visa_friendly_us"] for stats in stats_by_site.values()
+        )
+        console.print(
+            f"    US visa-friendly: {visa_count} role(s) kept by the opt-in filter "
+            "(text mentions sponsorship/OPT/CPT and no explicit refusal)"
+        )
     timing = (
         f"    Duration: {format_duration(duration)}  |  "
         f"estimated {format_duration(estimator.expected_total())}"
@@ -5200,6 +5703,12 @@ def main(argv: list[str] | None = None) -> int:
             f"{len(sync_result.changed)} changed, {len(sync_result.closed)} closed, "
             f"{len(sync_result.reopened)} reopened  ({cfg.state_db_file})"
         )
+        hidden_reposts = len(reposts_hidden) + len(wide_reposts_hidden)
+        if hidden_reposts:
+            console.print(
+                f"    Repeat posts hidden: {hidden_reposts} "
+                "(same company+title relisted under a new id)"
+            )
     else:
         console.print("    New this run: (state store disabled)")
     if harvested:

@@ -5,7 +5,9 @@ saved CSVs.  ``score_job`` accepts either a ``main.Job`` dataclass or a
 CSV-style mapping (for example a row from ``out/results/*.csv``).
 
 Scoring subtracts 5 points for every calendar day older than today; a job
-without a date is treated as one day old.  The feedback loop later loads
+without a date is treated as one day old.  A job older than ``stale_days``
+calendar days is floored at ``stale_score`` so stale rows still keep their
+relative order.  The feedback loop later loads
 ``data/weights.json`` over ``DEFAULT_WEIGHTS`` and passes it in; this module
 never reads or writes files itself.
 """
@@ -76,6 +78,9 @@ DEFAULT_WEIGHTS = {
     "unknown_date_days": 1,
     # Direct score penalty per calendar day older than today.
     "daily_penalty": 5.0,
+    # Jobs older than this many calendar days get a flat score.
+    "stale_days": 4,
+    "stale_score": 10.0,
     "skills_saturation": 3.0,
 }
 
@@ -211,8 +216,14 @@ def score_job(job, weights=DEFAULT_WEIGHTS) -> float:
     if total_weight <= 0:
         return 0.0
     total = sum(scores[key] * float(components.get(key, 0.0)) for key in scores)
+
+    stale_days = int(weights.get("stale_days", 4))
+    stale_score = float(weights.get("stale_score", 10.0))
     daily_penalty = float(weights.get("daily_penalty", 5.0)) * calendar_days_old
-    return round(
-        min(100.0, max(0.0, 100.0 * total / total_weight - daily_penalty)),
-        1,
-    )
+    raw = 100.0 * total / total_weight - daily_penalty
+    # A posting older than stale_days is floored at stale_score rather than
+    # collapsed to one identical flat value: that keeps stale rows ranked
+    # against each other (a 5-day-old role still beats a 20-day-old one)
+    # instead of producing dozens of tied 10.0s.
+    floor = stale_score if calendar_days_old > stale_days else 0.0
+    return round(min(100.0, max(floor, raw)), 1)

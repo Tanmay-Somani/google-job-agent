@@ -17,7 +17,7 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import main  # noqa: E402
-from cache_db import StateStore  # noqa: E402
+from cache_db import StateStore, content_key  # noqa: E402
 
 
 class FakeClient:
@@ -242,6 +242,32 @@ class AtsAdapterTests(unittest.TestCase):
         jobs = main.fetch_jibe(client, "jobs.acme.com", main.Config())
         self.assertEqual(len(jobs), 1)
         self.assertEqual(jobs[0].job_id, "7")
+
+    def test_jibe_merges_us_rows_when_visa_friendly_is_on(self):
+        india_url = "https://jobs.acme.com/api/jobs?limit=100&page=1&country=India"
+        all_url = "https://jobs.acme.com/api/jobs?limit=100&page=1"
+        india_job = {
+            "slug": "1",
+            "req_id": "1",
+            "title": "AI Engineer",
+            "full_location": "Pune, India",
+        }
+        us_job = {
+            "slug": "2",
+            "req_id": "2",
+            "title": "AI Engineer",
+            "full_location": "Austin, United States",
+        }
+        client = FakeClient(json_map={
+            india_url: {"totalCount": 1, "jobs": [{"data": india_job}]},
+            # The unfiltered pass repeats the India row and adds the US one.
+            all_url: {"totalCount": 2, "jobs": [{"data": india_job}, {"data": us_job}]},
+        })
+        cfg = main.Config()
+        cfg.us_visa_friendly = True
+
+        jobs = main.fetch_jibe(client, "jobs.acme.com", cfg)
+        self.assertEqual({job.job_id for job in jobs}, {"1", "2"})
 
 
 def binary_page(*chunks: str) -> str:
@@ -480,6 +506,7 @@ class InternshalaTests(unittest.TestCase):
     def test_parses_cards_and_marks_them_indian(self):
         cfg = main.Config()
         cfg.titles = ["AI Engineer"]
+        cfg.query_titles = list(cfg.titles)
         cfg.max_internshala_queries = 1
         url = "https://internshala.com/jobs/keywords-ai-engineer"
         client = FakeClient(cfg, text_map={url: "<html><body>" + self.CARD + "</body></html>"})
@@ -497,6 +524,7 @@ class IndiaBoardTests(unittest.TestCase):
     def test_hirist_reads_the_public_api(self):
         cfg = main.Config()
         cfg.titles = ["AI"]
+        cfg.query_titles = list(cfg.titles)
         cfg.max_hirist_queries = 1
         url = "https://gladiator.hirist.tech/job/search?query=AI&page=0&size=30"
         client = FakeClient(cfg, json_map={url: {"data": [{
@@ -529,6 +557,7 @@ class IndiaBoardTests(unittest.TestCase):
     def test_cutshort_reads_the_next_data_payload(self):
         cfg = main.Config()
         cfg.titles = ["AI"]
+        cfg.query_titles = list(cfg.titles)
         cfg.max_cutshort_pages = 1
         job = {
             "_id": "6a2aa635dec7980d34d9548c",
@@ -596,8 +625,10 @@ class IndiaOnlyFilterTests(unittest.TestCase):
         self.cfg.skip_senior = False
         self.cfg.max_age_days = 0
 
-    def filter_one(self, location):
-        return main.enrich_and_filter([make_job(location_raw=location)], self.cfg)
+    def filter_one(self, location, **kwargs):
+        return main.enrich_and_filter(
+            [make_job(location_raw=location, **kwargs)], self.cfg
+        )
 
     def test_indian_city_without_the_word_india_is_kept(self):
         kept, stats = self.filter_one("Bengaluru, Karnataka")
@@ -616,10 +647,116 @@ class IndiaOnlyFilterTests(unittest.TestCase):
         self.assertEqual(kept, [])
         self.assertEqual(stats["us_location"], 1)
 
+    def test_us_visa_friendly_is_opt_in(self):
+        kept, stats = self.filter_one(
+            "New York, NY, USA",
+            description="We provide visa sponsorship and H-1B support.",
+        )
+        self.assertEqual(kept, [])
+        self.assertEqual(stats["us_location"], 1)
+        self.assertEqual(stats["visa_friendly_us"], 0)
+
+    def test_us_role_with_sponsorship_signal_is_kept_when_opted_in(self):
+        self.cfg.us_visa_friendly = True
+        kept, stats = self.filter_one(
+            "New York, NY, USA",
+            description="Visa sponsorship available; OPT and STEM OPT welcome.",
+        )
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0].matched_location, "US (visa-friendly)")
+        self.assertEqual(stats["visa_friendly_us"], 1)
+        self.assertEqual(stats["us_location"], 0)
+
+    def test_us_role_without_a_sponsorship_signal_stays_out(self):
+        self.cfg.us_visa_friendly = True
+        kept, stats = self.filter_one(
+            "New York, NY, USA", description="Build backend services in Python."
+        )
+        self.assertEqual(kept, [])
+        self.assertEqual(stats["us_location"], 1)
+
+    def test_an_explicit_no_sponsorship_beats_a_positive_signal(self):
+        self.cfg.us_visa_friendly = True
+        kept, stats = self.filter_one(
+            "New York, NY, USA",
+            description=(
+                "Visa sponsorship available for the right candidate. "
+                "Note: we cannot sponsor applicants who need an H-1B."
+            ),
+        )
+        self.assertEqual(kept, [])
+        self.assertEqual(stats["us_location"], 1)
+
+    def test_us_citizens_only_is_not_visa_friendly(self):
+        self.cfg.us_visa_friendly = True
+        kept, stats = self.filter_one(
+            "New York, NY, USA",
+            description="H-1B transfer supported. US citizens only.",
+        )
+        self.assertEqual(kept, [])
+        self.assertEqual(stats["us_location"], 1)
+
+    def test_is_us_location_recognises_us_and_rejects_other_countries(self):
+        self.assertTrue(main.is_us_location("United States", ""))
+        self.assertTrue(main.is_us_location("", "Austin, TX"))
+        self.assertFalse(main.is_us_location("Canada", "Toronto, ON"))
+
+    def test_is_visa_friendly_job_reads_title_description_and_location(self):
+        positive = make_job(description="Open to sponsorship and OPT candidates.")
+        self.assertTrue(main.is_visa_friendly_job(positive))
+        negative = make_job(description="No visa sponsorship is provided.")
+        self.assertFalse(main.is_visa_friendly_job(negative))
+        empty = make_job(description="")
+        self.assertFalse(main.is_visa_friendly_job(empty))
+        # Lowercase "opt" is an ordinary verb, not the student-visa acronym.
+        ordinary = make_job(description="You may opt for a hybrid schedule.")
+        self.assertFalse(main.is_visa_friendly_job(ordinary))
+
+    def test_visa_boilerplate_and_hedged_refusals_are_rejected(self):
+        anthropic = make_job(description=(
+            "Visa sponsorship: We do sponsor visas! However, we aren't able to "
+            "successfully sponsor visas for every role and every candidate."
+        ))
+        self.assertFalse(main.is_visa_friendly_job(anthropic))
+        not_guaranteed = make_job(description=(
+            "Immigration assistance or visa sponsorship is not guaranteed."
+        ))
+        self.assertFalse(main.is_visa_friendly_job(not_guaranteed))
+        unable = make_job(description=(
+            "We are unable to sponsor or take over sponsorship of an employment visa."
+        ))
+        self.assertFalse(main.is_visa_friendly_job(unable))
+
+    def test_visa_positive_inside_eeo_boilerplate_is_ignored(self):
+        eeo = make_job(description=(
+            "We are an equal opportunity employer. H-1B sponsorship available."
+        ))
+        self.assertFalse(main.is_visa_friendly_job(eeo))
+        genuine = make_job(
+            description="We will sponsor an H-1B transfer for this role."
+        )
+        self.assertTrue(main.is_visa_friendly_job(genuine))
+
     def test_india_only_can_be_disabled(self):
         self.cfg.india_only = False
         kept, _ = self.filter_one("Remote, Global")
         self.assertEqual(len(kept), 1)
+
+    def test_dump_includes_us_visa_friendly_rows_only_when_opted_in(self):
+        job = make_job(
+            title="Backend Developer",
+            location_raw="New York, NY, USA",
+            description="We offer visa sponsorship and H-1B support.",
+        )
+        fetched = {"greenhouse": [job]}
+
+        without = main.build_india_remote_dump(fetched, self.cfg)
+        self.assertEqual(without, [])
+
+        self.cfg.us_visa_friendly = True
+        with_opt_in = main.build_india_remote_dump(fetched, self.cfg)
+        self.assertEqual(len(with_opt_in), 1)
+        self.assertEqual(with_opt_in[0].title, "Backend Developer")
 
 
 class DeltaStateTests(unittest.TestCase):
@@ -658,6 +795,59 @@ class DeltaStateTests(unittest.TestCase):
         result = self.store.sync_jobs([], [])
         self.assertEqual(result.closed, [])
         self.assertEqual(self.store.job_count(open_only=True), 1)
+
+    def test_content_key_ignores_case_and_punctuation(self):
+        self.assertEqual(
+            content_key("NayePankh  Foundation", "Data-Science"),
+            content_key("nayepankh foundation", "Data Science"),
+        )
+        self.assertEqual(content_key("", "Data Science"), "")
+
+    def test_repost_under_a_new_job_id_is_dropped(self):
+        first = make_job(job_id="1")
+        self.store.sync_jobs(
+            [first.state_entry()],
+            [("greenhouse", "acme")],
+            seen_at="2026-01-01T00:00:00Z",
+        )
+        self.store.record_content(
+            [first.state_entry()], seen_at="2026-01-01T00:00:00Z"
+        )
+
+        relist = make_job(
+            job_id="2",
+            job_url="https://example.com/2",
+            apply_url="https://example.com/2/apply",
+        )
+        kept, dropped = main.drop_republished([relist], self.store)
+        self.assertEqual(kept, [])
+        self.assertEqual(dropped, [relist])
+
+    def test_the_same_posting_is_kept_on_later_runs(self):
+        first = make_job(job_id="1")
+        self.store.sync_jobs(
+            [first.state_entry()],
+            [("greenhouse", "acme")],
+            seen_at="2026-01-01T00:00:00Z",
+        )
+        self.store.record_content(
+            [first.state_entry()], seen_at="2026-01-01T00:00:00Z"
+        )
+
+        again = make_job(job_id="1")
+        kept, dropped = main.drop_republished([again], self.store)
+        self.assertEqual(kept, [again])
+        self.assertEqual(dropped, [])
+
+    def test_blank_company_rows_are_never_suppressed(self):
+        first = make_job(company="", job_id="1", job_url="https://example.com/1")
+        self.store.sync_jobs([first.state_entry()], [])
+        self.store.record_content([first.state_entry()])
+
+        second = make_job(company="", job_id="2", job_url="https://example.com/2")
+        kept, dropped = main.drop_republished([second], self.store)
+        self.assertEqual(kept, [second])
+        self.assertEqual(dropped, [])
 
 
 class WorkdayUnavailableTests(unittest.TestCase):

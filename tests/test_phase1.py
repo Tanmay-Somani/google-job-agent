@@ -86,6 +86,25 @@ class StateStoreTests(unittest.TestCase):
         self.assertEqual(self.store.boards_for("greenhouse"), ["acme", "beta"])
         self.assertEqual(self.store.board_count(), 2)
 
+    def test_boards_that_produced_kept_jobs_outrank_raw_volume(self):
+        # "global" scrapes 500 rows but contributes nothing kept; "india"
+        # scrapes 5 and produced a kept posting this run, so it must come
+        # first despite the far lower yield_7d.
+        self.store.upsert_boards({"greenhouse": ["global", "india"]}, source="seed")
+        self.store.record_board_result("greenhouse", "global", True, jobs=500)
+        self.store.record_board_result("greenhouse", "india", True, jobs=5)
+        self.store.sync_jobs([
+            {
+                "fingerprint": "greenhouse:india:1",
+                "site": "greenhouse",
+                "board": "india",
+                "job_id": "1",
+                "title": "Data Engineer",
+                "company": "Acme",
+            }
+        ])
+        self.assertEqual(self.store.boards_for("greenhouse"), ["india", "global"])
+
     def test_failure_backoff_then_disable(self):
         self.store.upsert_board("lever", "dead", source="seed")
         self.store.record_board_result("lever", "dead", False, error="500")

@@ -63,6 +63,13 @@ Title matching is relaxed: a keyword also matches when it runs into the next
 word, so `AI Engineer` matches `AI Engineering Manager`. Location matching
 stays strict on word boundaries, so `India` never matches `Indiana`.
 
+The bare keywords `AI` and `ML` are treated as **weak**: they only count when
+the title also names a technical role (`Engineer`, `Developer`, `Scientist`,
+`Analyst`, `Data`, `Platform`, `Agent Development`, ...), so `AI Engineer` and
+`AI/ML` still match while `AI Video Editor`, `AI Content Creator` and
+`AI Trainer` do not. Non-technical titles (content, marketing, SEO, video,
+business development, design, admin, trainer) are excluded outright.
+
 **Output is India-only by default.** Before the matrix is consulted, a row must
 *prove* it is in India: an `India` country/city, an Indian city name
 (`Bengaluru`, `Pune`, ...), `India` in the location string, or an `IN` country
@@ -71,6 +78,20 @@ hint. US, Canada and global-remote rows (`Remote, Global`, `Remote - Canada`,
 location keyword. Set `INDIA_ONLY=0` (or pass `--no-india-only`) to restore the
 old behaviour. The counts appear as `US roles` and `Non-India` in the results
 table.
+
+**Opt-in: US visa-friendly roles.** Set `US_VISA_FRIENDLY=1` (or pass
+`--us-visa-friendly`) while India-only mode is on to also keep US postings whose
+text signals sponsorship support - `visa sponsorship`, `H-1B`, `OPT`, `CPT`,
+`STEM OPT`, `F-1`, "willing to sponsor", and similar phrases. An explicit
+refusal wins over any positive signal, so "no sponsorship", "US citizens only",
+or a security-clearance requirement still drops the row. Hedged or reserved
+wording also counts as a refusal - "unable to sponsor", "sponsorship is not
+guaranteed", "we sponsor visas but not for every role" - and a positive signal
+that only appears inside an equal-opportunity boilerplate paragraph is ignored.
+These roles are tagged
+`US (visa-friendly)` in the location column and the per-site stats show
+`visa_friendly_us`. The check is a text heuristic, not a guarantee: always read
+the posting's own sponsorship terms before applying.
 
 The script creates this file with every cell enabled the first time it runs, and
 prints the active matrix at the start of every run.
@@ -296,6 +317,11 @@ Board selection reads this health first, so a dead slug is attempted **once**
 instead of on every run. Seed packs and `boards.csv` are re-read with
 `reenable=False`, so mentioning a disabled board again does not resurrect it.
 
+Within a site, boards are ordered by what actually produced a kept posting in
+the last 30 days, then by current health, then by raw `yield_7d`. That stops a
+huge global board (thousands of rows, no India roles) from crowding an
+India-heavy board out of the per-site cap.
+
 `python main.py --check-boards` probes the whole cache in one pass (using the
 same method each adapter uses, including Workday's `POST`), writes
 `out/results/board_health.csv`, disables the dead boards, and exits without
@@ -337,8 +363,10 @@ API key is required.
 | `USER_AGENT` | Chrome UA | Override the user agent. |
 | `REQUIRE_LOCATION_MATCH` | `1` | Set to `0` to keep jobs with no location match. |
 | `INDIA_ONLY` | `1` | Set to `0` to keep non-India remote rows (strict India-only output is the default). |
+| `US_VISA_FRIENDLY` | `0` | Set to `1` to also keep US roles whose text signals visa sponsorship/OPT/CPT (only applies while `INDIA_ONLY=1`). |
 | `STATE_DB_FILE` | `data/state.db` | SQLite store: board registry, HTTP cache and seen-jobs history. |
 | `USE_STATE_DB` | `1` | Set to `0` to disable the seen-jobs delta (`NEW THIS RUN`, `new_jobs-*.csv`). |
+| `SUPPRESS_REPOSTS` | `1` | Set to `0` to keep roles a company relists under a new job id. |
 | `SEEDS_DIR` | `data/seeds` | Folder of seed board packs (`*.csv`) merged with `boards.csv`. |
 | `BOARD_DELAY` | `0.35` | Base seconds between requests to non-sensitive board hosts. |
 | `BOARD_JITTER` | `0.15` | Random extra seconds added per board request. |
@@ -372,7 +400,9 @@ python main.py --quick            # fast smoke test (3 boards per site)
 python main.py --no-raw-cache     # re-fetch every board instead of replaying the cache
 python main.py --no-robots-check  # skip the advisory robots.txt check
 python main.py --no-state-db      # no seen-jobs delta (no NEW flag / new_jobs CSV)
+python main.py --keep-reposts     # keep roles a company relists under a new id
 python main.py --no-india-only    # keep non-India remote rows
+python main.py --us-visa-friendly # also keep US roles that look visa-friendly
 python main.py --sites greenhouse,lever
 python main.py --sites internshala,hirist,cutshort   # India-only sources
 python main.py --titles "AI Engineer,ML Engineer" --locations "India,Pune"
@@ -491,19 +521,32 @@ file is written each run, so earlier runs are never overwritten.
 overwritten on every run. When a company posts several roles, only its
 highest-scoring row is kept, so the same foundation cannot fill the list.
 
+**Repeat posters are hidden across runs.** Some boards - Internshala especially -
+give a relisted role a fresh job id, which used to make every foundation repost
+look like a brand-new job. The state store now remembers the first posting that
+owned each normalised `company + title` pair. A later posting of that pair under
+a different id is treated as a relist and dropped from the site CSVs, the
+workbook, the apply lists, the new-jobs delta and the India/remote dump. Rows
+with a blank company are never suppressed because there is nothing reliable to
+match on. Set `SUPPRESS_REPOSTS=0` (or pass `--keep-reposts`) to restore the old
+behaviour.
+
 Scores come from `scoring.py`: 40 points for skill-term matches, 20 for
 entry-level fit, 15 for an India / preferred-city location and 10 for having a
 Google Form or direct apply link. Then **5 points are subtracted for every
 calendar day older than today** (a posting from yesterday is 5 points lower
 than the same posting today). Jobs without a date are treated as one day old.
 Missing fields score zero for that component; the result is always 0-100. The
-starting weights are hard-coded in `DEFAULT_WEIGHTS` for now.
+starting weights are hard-coded in `DEFAULT_WEIGHTS` for now. Postings older
+than four calendar days are floored at `stale_score` (10) instead of collapsing
+to a single flat value, so stale rows still rank against each other.
 
 `india_remote_all.csv` is the overflow pile. The strict filters leave only a
 handful of roles, so entry-level postings in India (or remote and naming India)
 within each source's freshness window are kept here when the *title* did not match — e.g.
 "Fullstack Engineer, Pune". Senior, lead, mid-level and roles asking for more
-than `MAX_YEARS` are still excluded, as are sales/recruiter/freelance titles.
+than `MAX_YEARS` are still excluded, as are sales/recruiter/freelance and
+content/marketing/video/trainer titles.
 Anything whose title did match is already in `apply_list-<YYYYMMDD-HHMMSS>.csv`. `Hybrid` does not
 count as remote.
 

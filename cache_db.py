@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 from dataclasses import dataclass, field
@@ -49,6 +50,22 @@ def job_fingerprint(
             f"{(title or '').strip().lower()}|{(company or '').strip().lower()}"
         )
     return hashlib.sha1(f"{site}\n{ident}".encode("utf-8")).hexdigest()
+
+
+def content_key(company: str, title: str) -> str:
+    """Stable company+title identity, independent of the board's posting id.
+
+    Some boards (Internshala especially) hand a relisted role a brand-new job
+    id each time a foundation reposts it, so the id-based fingerprint sees a
+    new job every run.  Hashing the normalised employer and title instead lets
+    the store recognise the relist as the same role.  A blank employer or title
+    returns ``""`` because there is nothing reliable to match on.
+    """
+    company_norm = re.sub(r"[^a-z0-9]+", " ", (company or "").lower()).strip()
+    title_norm = re.sub(r"[^a-z0-9]+", " ", (title or "").lower()).strip()
+    if not company_norm or not title_norm:
+        return ""
+    return hashlib.sha1(f"{company_norm}\n{title_norm}".encode("utf-8")).hexdigest()
 
 
 @dataclass
@@ -192,6 +209,23 @@ class StateStore:
                 CREATE INDEX IF NOT EXISTS idx_jobs_open
                     ON jobs (closed_at, last_seen);
 
+                -- The first posting that owned each company+title pair.  A
+                -- later posting with a different fingerprint is a relist of
+                -- that role (foundations rotate the board's job id), so it can
+                -- be hidden instead of treated as a new job.
+                CREATE TABLE IF NOT EXISTS job_content (
+                    content_key       TEXT PRIMARY KEY,
+                    first_fingerprint TEXT NOT NULL,
+                    company           TEXT NOT NULL DEFAULT '',
+                    title             TEXT NOT NULL DEFAULT '',
+                    first_seen        TEXT NOT NULL,
+                    last_seen         TEXT NOT NULL,
+                    repost_count      INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_job_content_first_seen
+                    ON job_content (first_seen);
+
                 CREATE TABLE IF NOT EXISTS runs (
                     run_id        INTEGER PRIMARY KEY AUTOINCREMENT,
                     started_at    TEXT NOT NULL,
@@ -218,6 +252,46 @@ class StateStore:
                 """
             )
             self._conn.commit()
+            self._backfill_content()
+
+    def _backfill_content(self) -> None:
+        """Seed ``job_content`` from the job history exactly once.
+
+        Existing state.db files predate the content table, so without this a
+        repost would survive the first run after the upgrade.  The earliest
+        stored row for each company+title becomes the owner.
+        """
+        if self._meta("content_backfill_v1"):
+            return
+        rows = self._rows(
+            "SELECT fingerprint, company, title, first_seen FROM jobs "
+            "ORDER BY first_seen"
+        )
+        with self._lock:
+            for row in rows:
+                key = content_key(
+                    str(row["company"] or ""), str(row["title"] or "")
+                )
+                if not key:
+                    continue
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO job_content (
+                        content_key, first_fingerprint, company, title,
+                        first_seen, last_seen
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        key,
+                        str(row["fingerprint"]),
+                        str(row["company"] or ""),
+                        str(row["title"] or ""),
+                        str(row["first_seen"]),
+                        str(row["first_seen"]),
+                    ),
+                )
+            self._conn.commit()
+        self._set_meta("content_backfill_v1", _iso())
 
     def _rows(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
         with self._lock:
@@ -282,14 +356,41 @@ class StateStore:
                 added += 1
         return added
 
-    def boards_for(self, site: str, include_disabled: bool = False) -> list[str]:
+    def boards_for(
+        self,
+        site: str,
+        include_disabled: bool = False,
+        recent_days: int = 30,
+    ) -> list[str]:
+        """Boards for a site, most valuable first.
+
+        ``yield_7d`` counts raw rows scraped, so huge global boards would
+        always win the per-site cap even when they contribute no India or
+        entry-level jobs.  Order by what actually produced a *kept* posting
+        recently, then push currently-failing boards to the back.
+        """
+        cutoff = _iso(_now() - timedelta(days=max(1, recent_days)))
         rows = self._rows(
             """
             SELECT board FROM boards
             WHERE site = ? AND (enabled = 1 OR ? = 1)
-            ORDER BY yield_7d DESC, fail_count ASC, board COLLATE NOCASE
+            ORDER BY
+                EXISTS (
+                    SELECT 1 FROM jobs j
+                    WHERE j.site = boards.site
+                      AND j.board = boards.board
+                      AND j.first_seen >= ?
+                ) DESC,
+                CASE
+                    WHEN last_error IS NOT NULL
+                     AND (last_ok IS NULL OR last_error > last_ok)
+                    THEN 1 ELSE 0
+                END ASC,
+                fail_count ASC,
+                yield_7d DESC,
+                board COLLATE NOCASE
             """,
-            (site, 1 if include_disabled else 0),
+            (site, 1 if include_disabled else 0, cutoff),
         )
         return [row["board"] for row in rows]
 
@@ -464,6 +565,90 @@ class StateStore:
             (1 if open_only else 0,),
         )
         return int(rows[0]["n"]) if rows else 0
+
+    def content_owners(self, keys: Iterable[str]) -> dict[str, str]:
+        """Map each content key to the fingerprint that first owned it."""
+        wanted = sorted({str(key) for key in keys if key})
+        owners: dict[str, str] = {}
+        if not wanted:
+            return owners
+        with self._lock:
+            # Stay under SQLite's bound-parameter limit on older builds.
+            for start in range(0, len(wanted), 500):
+                chunk = wanted[start:start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    "SELECT content_key, first_fingerprint FROM job_content "
+                    f"WHERE content_key IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    owners[str(row["content_key"])] = str(
+                        row["first_fingerprint"]
+                    )
+        return owners
+
+    def record_content(
+        self, entries: Iterable[dict[str, Any]], seen_at: str | None = None
+    ) -> int:
+        """Remember the first posting that owned each company+title pair.
+
+        Entries that reuse a key owned by a different fingerprint are recorded
+        as relists (``repost_count`` grows) but never take ownership, so a
+        foundation cannot reset the clock by relisting under a new job id.
+        Returns the number of relists seen.
+        """
+        seen_at = seen_at or _iso()
+        relists = 0
+        with self._lock:
+            for entry in entries:
+                key = str(entry.get("content_key") or "")
+                if not key:
+                    key = content_key(
+                        str(entry.get("company") or ""),
+                        str(entry.get("title") or ""),
+                    )
+                fingerprint = str(entry.get("fingerprint") or "")
+                if not key or not fingerprint:
+                    continue
+                row = self._conn.execute(
+                    "SELECT first_fingerprint FROM job_content "
+                    "WHERE content_key = ?",
+                    (key,),
+                ).fetchone()
+                if row is None:
+                    self._conn.execute(
+                        """
+                        INSERT INTO job_content (
+                            content_key, first_fingerprint, company, title,
+                            first_seen, last_seen, repost_count
+                        ) VALUES (?, ?, ?, ?, ?, ?, 0)
+                        """,
+                        (
+                            key,
+                            fingerprint,
+                            str(entry.get("company") or ""),
+                            str(entry.get("title") or ""),
+                            seen_at,
+                            seen_at,
+                        ),
+                    )
+                elif str(row["first_fingerprint"]) != fingerprint:
+                    relists += 1
+                    self._conn.execute(
+                        "UPDATE job_content SET last_seen = ?, "
+                        "repost_count = repost_count + 1 "
+                        "WHERE content_key = ?",
+                        (seen_at, key),
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE job_content SET last_seen = ? "
+                        "WHERE content_key = ?",
+                        (seen_at, key),
+                    )
+            self._conn.commit()
+        return relists
 
     def sync_jobs(
         self,
