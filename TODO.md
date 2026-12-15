@@ -54,11 +54,12 @@
 - [x] `out/results/india_remote_all.csv` - entry-level India / remote-India postings the
       title filter rejected (senior, lead and mid-level still excluded)
 - [x] Freshness filter: drop board postings older than `MAX_AGE_DAYS=14`
-- [x] Raw response cache in `data/raw_cache/` (24h TTL) - repeat runs are ~5x faster
+- [x] Raw response cache in `data/raw_cache/` (6h TTL) - repeat runs are ~5x faster
 - [x] Validation gate + `out/results/validation_report.txt` before results are shipped
 - [x] Advisory `robots.txt` check per host (reported, never enforced)
 - [x] Offline unit tests (`tests/test_parsers.py`, `tests/test_sources.py`,
-      `tests/test_phase1.py`, 128 tests, stdlib `unittest`)
+      `tests/test_phase1.py`, `tests/test_board_health.py`, `tests/test_growth.py`,
+      177 tests + 9 subtests, stdlib `unittest`)
 - [x] Fix: a Workday *job* URL was cached as a board slug, costing 34 failed
       requests per bad board; now rejected and aborted after one request
 - [x] Fix: Workday `422` is treated as a dead board (wrong `wdN` data centre or
@@ -111,6 +112,17 @@
 - [x] **Host-aware jittered throttling** - sensitive hosts (LinkedIn, Naukri,
       Indeed) use `REQUEST_DELAY` + `DELAY_JITTER`; board hosts use the faster
       `BOARD_DELAY` + `BOARD_JITTER`
+- [x] **Self-evolving growth backbone** - per-run/source telemetry, a persistent
+      company registry, a candidate-board queue mined from stored jobs / raw
+      cache / `data/companies.txt`, capped polite probes that promote only live
+      boards, and a proven / exploration / recovery board budget. Dead candidates
+      are marked `dead`, never deleted; manual CSV/DB overrides stay authoritative
+- [x] **Source telemetry export** - `out/results/source_yield.csv` plus the
+      `source_stats` table record scraped / kept / unique companies / apply links /
+      detail failures / requests / duration / error per run, site, board and query
+- [x] **Non-destructive schema growth** - old `state.db` files gain board health
+      and growth columns in place; no DB deletion or rebuild
+- [x] Offline tests for the growth layer -> `tests/test_growth.py`
 - [x] `parse_date_any` handles ISO, RFC-2822, epoch integers and Recruitee's
       `" UTC"` suffix
 
@@ -133,9 +145,20 @@
 - [ ] **Company-level Greenhouse/Lever/Ashby lists.** Some boards expose a
       second-level "all departments" endpoint; enumerating them avoids one
       request per board.
-- [ ] **Order boards by freshness/yield.** `boards.csv` is scraped in
-      alphabetical order, so a `MAX_BOARDS_PER_SITE` cap can cut off
-      India-heavy boards. Rank by recent yield instead.
+- [x] **Order boards by freshness/yield.** Boards are ranked by kept roles per
+      request with an exploration / recovery budget, so a `MAX_BOARDS_PER_SITE`
+      cap no longer cuts off India-heavy boards.
+- [ ] **More roles per company.** When one employer exposes several ATS boards
+      or departments, fetch all relevant ones instead of stopping at the first
+      live board.
+- [ ] **Value-ranked detail fetching.** Spend the per-board detail budget on
+      postings most likely to be kept, rather than the first N related titles.
+- [ ] **Query self-tuning.** Use `source_stats` / `source_yield.csv` to demote
+      queries that never contribute kept roles and promote productive ones.
+- [ ] **Feedback scoring.** Feed `NEW`, kept and apply outcomes back into the
+      company/board confidence scores.
+- [ ] **Dedicated `--evolve` mode.** Run harvesting/probing/telemetry reporting
+      without a full scrape.
 
 ## Data quality
 
@@ -212,8 +235,8 @@
       `relative_posted_to_datetime`, `board_key_from_url`, `load_search_matrix`
       and `robust_average` -> `tests/test_parsers.py`
 - [x] **Source + delta tests** -> `tests/test_sources.py` (ATS/feed/Internshala
-      adapters, India-only filtering, seen-jobs delta); suite is now 128 tests,
-      fully offline
+      adapters, India-only filtering, seen-jobs delta); full suite is now
+      177 tests + 9 subtests, fully offline
 - [ ] **Add `load_search_matrix` and `robust_average` to the test suite**
       (the current 128 cover the parsers, filters, writers, caches, sources,
       delta store and validation).

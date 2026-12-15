@@ -110,15 +110,19 @@ tests/
   test_sources.py    offline tests for the ATS/feed/India-board adapters,
                      India-only filtering and the seen-jobs delta store
   test_phase1.py     offline tests for the board registry / HTTP cache
+  test_board_health.py  offline tests for board outcome tracking / --check-boards
+  test_growth.py     offline tests for the company registry, discovery and telemetry
 
 data/              state the script reads and writes (safe to delete, it rebuilds)
   search_terms.csv    <- the search matrix you edit
   boards.csv          cached job board list (readable export of the board registry)
+  companies.txt       optional company-name seeds for discovery (one per line)
   seeds/*.csv         seed board packs, merged with boards.csv on every run
-  state.db            board registry, HTTP cache and seen-jobs history (see Delta below)
+  state.db            board registry, HTTP cache, company registry, board
+                      candidates, source telemetry and seen-jobs history
   quarantine/         dead boards removed during an audit (not scraped, kept for restore)
   run_history.json    durations of previous runs (used for the ETA estimate)
-  raw_cache/          raw board responses, replayed for 24h (see below)
+  raw_cache/          raw board responses, replayed for 6h (see below)
 
 out/results/       the results
   greenhouse.csv     one row per job
@@ -146,6 +150,7 @@ out/results/       the results
   apply_list-<YYYYMMDD-HHMMSS>.csv     compact apply-first list (only rows with an apply link)
   top10_today.csv                       the 10 highest-scoring apply-ready jobs, refreshed each run
   board_health.csv                      only with --check-boards: SITE / BOARD / STATUS / ERROR
+  source_yield.csv                      per run / site / board / query yield and cost
   validation_report.txt  pass / warn / fail checks on the rows that were written
 ```
 
@@ -296,13 +301,22 @@ the row has no other link.
 1. **Seed packs** - verified boards ship in `data/seeds/*.csv`. Add your own
    rows there to cover a new company. `india_ashby.csv` keeps the India-heavy
    Ashby boards (`Meraki-Labs`, `wisdom-ai`, `anuvaya`, `cerebras`,
-   `mistral.ai`) in the list even when `boards.csv` is rebuilt.
+   `mistral.ai`) in the list even when `boards.csv` is rebuilt. These manual
+   rows are authoritative: they are registered with `manual = 1` and are never
+   removed by an automatic discovery or health update.
 2. **`data/boards.csv`** - the cached board list, read on every run. Boards
    harvested from employer apply links in scraped rows are added here too, so
    the list grows with every run.
+3. **Self-discovery** - every run also mines the existing `state.db` (stored
+   job rows and cached payloads) and the optional `data/companies.txt` for
+   employer names and ATS URLs. New employers go into a **company registry**;
+   new board URLs go into a **candidate queue** with a confidence score. A
+   small, capped batch is probed politely each run, and only boards that return
+   live job data are promoted into the scrape list. Failed candidates are
+   marked `dead`, never deleted, so they are not repeatedly retried.
 
 For every board found, the script pulls the **entire** board and filters
-locally.
+locally. Google Jobs and Instahyre are not re-added.
 
 ### Board health (dead boards are not retried)
 
@@ -321,6 +335,21 @@ Within a site, boards are ordered by what actually produced a kept posting in
 the last 30 days, then by current health, then by raw `yield_7d`. That stops a
 huge global board (thousands of rows, no India roles) from crowding an
 India-heavy board out of the per-site cap.
+
+The per-site cap is now split into a **budget**: by default ~70% proven boards,
+20% exploration candidates, and 10% boards in cooldown that get one recovery
+attempt. Unused slots roll back to the proven pool, so a quiet week never
+wastes requests. Manual boards are prioritised. The ranking uses kept roles per
+request, not just scraped volume. Use `--no-auto-discover` to freeze discovery,
+`--discover-probes N` to cap probes for one run, and `EXPLORATION_RATIO` /
+`RECOVERY_RATIO` to retune the split.
+
+Every run also writes `out/results/source_yield.csv` and records the same rows
+in `source_stats`: run id, site, board, query, scraped, kept, unique companies,
+apply links, detail failures, requests, duration and error. The company
+registry refreshes `opening_count` from open rows in `jobs` and `kept_count`
+from this run's kept roles; a company marked disabled / blacklisted / manual by
+hand is never overwritten by an automatic update.
 
 `python main.py --check-boards` probes the whole cache in one pass (using the
 same method each adapter uses, including Workday's `POST`), writes
@@ -352,6 +381,12 @@ API key is required.
 | `TITLES` | see the matrix above | Title keywords. Used only when the matrix CSV is missing. |
 | `LOCATIONS` | `India,Bangalore,Bengaluru,Hyderabad,Pune,Chennai,Indore,Remote` | Location keywords. Used only when the matrix CSV is missing. |
 | `MAX_BOARDS_PER_SITE` | `200` | Cap on boards scraped per site. |
+| `AUTO_DISCOVER` | `1` | Mine stored jobs/cache for companies and board candidates, then probe a capped batch. Set to `0` to freeze discovery. |
+| `DISCOVERY_PROBE_LIMIT` | `20` | Max new board candidates probed per run. |
+| `HARVEST_CACHE_URLS` | `500` | Max cached URLs mined for board candidates per run. |
+| `HARVEST_STORE_ROWS` | `2000` | Max stored job rows mined for companies/boards per run. |
+| `EXPLORATION_RATIO` | `0.2` | Share of the per-site board budget reserved for new candidates. |
+| `RECOVERY_RATIO` | `0.1` | Share reserved for boards in cooldown. Unused slots roll back to proven boards. |
 | `DATA_DIR` | `data` | Folder for the script's state files. |
 | `BOARDS_FILE` | `data/boards.csv` | Board cache location. |
 | `OUT_DIR` | `out/results` | Output directory. |
@@ -399,6 +434,8 @@ python main.py --quick            # fast smoke test (3 boards per site)
 python main.py --no-raw-cache     # re-fetch every board instead of replaying the cache
 python main.py --no-robots-check  # skip the advisory robots.txt check
 python main.py --no-state-db      # no seen-jobs delta (no NEW flag / new_jobs CSV)
+python main.py --no-auto-discover # do not harvest or probe new board candidates
+python main.py --discover-probes 5 # cap candidate probes for this run
 python main.py --keep-reposts     # keep roles a company relists under a new id
 python main.py --no-india-only    # keep non-India remote rows
 python main.py --us-visa-friendly # also keep US roles that look visa-friendly

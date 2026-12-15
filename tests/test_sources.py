@@ -878,19 +878,24 @@ class WorkdayUnavailableTests(unittest.TestCase):
         return jobs, client.calls, captured.getvalue()
 
     def test_422_reports_once_and_stops(self):
-        jobs, calls, output = self._fetch(422)
-        self.assertEqual(jobs, [])
-        self.assertEqual(calls, 1)
-        self.assertEqual(output.count("unavailable"), 1)
-        self.assertIn("422", output)
-        self.assertIn("data centre", output)
+        cfg = main.Config()
+        cfg.workday_terms = ["AI", "Machine Learning", "Data Scientist"]
+        client = self.FailingClient(422)
+        with self.assertRaises(RuntimeError) as ctx:
+            main.fetch_workday(client, "ey.wd3.myworkdayjobs.com/EYCareers", cfg)
+        self.assertEqual(client.calls, 1)
+        self.assertIn("422", str(ctx.exception))
+        self.assertIn("data centre", str(ctx.exception))
 
     def test_404_reports_once_and_stops(self):
-        jobs, calls, output = self._fetch(404)
-        self.assertEqual(jobs, [])
-        self.assertEqual(calls, 1)
-        self.assertEqual(output.count("unavailable"), 1)
-        self.assertIn("not found", output)
+        cfg = main.Config()
+        cfg.workday_terms = ["AI", "Machine Learning", "Data Scientist"]
+        client = self.FailingClient(404)
+        with self.assertRaises(RuntimeError) as ctx:
+            main.fetch_workday(client, "ey.wd3.myworkdayjobs.com/EYCareers", cfg)
+        self.assertEqual(client.calls, 1)
+        self.assertIn("404", str(ctx.exception))
+        self.assertIn("not found", str(ctx.exception))
 
     def test_a_transient_error_only_skips_that_term(self):
         jobs, calls, output = self._fetch(503)

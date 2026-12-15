@@ -74,6 +74,7 @@ from cache_db import (
     StateStore,
     content_key,
     job_fingerprint,
+    normalize_company_key,
 )
 from scoring import DEFAULT_WEIGHTS, score_job
 
@@ -1031,6 +1032,15 @@ class Config:
     search_terms_file: Path = Path("data/search_terms.csv")
     matrix: SearchMatrix | None = None
     max_boards_per_site: int = 200
+    # Growth loop: harvest companies/board candidates from stored jobs, the raw
+    # cache and company names, then probe a small capped batch each run.  Only
+    # candidates that return live jobs are promoted to the scrape list.
+    auto_discover: bool = True
+    discovery_probe_limit: int = 20
+    harvest_cache_urls: int = 500
+    harvest_store_rows: int = 2000
+    exploration_ratio: float = 0.2
+    recovery_ratio: float = 0.1
     boards_file: Path = Path("data/boards.csv")
     # Curated seed packs (data/seeds/*.csv) are merged into the board list on
     # every run, so coverage grows without spending search credits.
@@ -1166,6 +1176,24 @@ class Config:
         cfg.max_boards_per_site = int(
             env_get("MAX_BOARDS_PER_SITE", str(cfg.max_boards_per_site), env_values)
         )
+        cfg.auto_discover = env_get(
+            "AUTO_DISCOVER", "1", env_values
+        ).lower() not in ("0", "false", "no")
+        cfg.discovery_probe_limit = max(0, int(
+            env_get("DISCOVERY_PROBE_LIMIT", str(cfg.discovery_probe_limit), env_values)
+        ))
+        cfg.harvest_cache_urls = max(0, int(
+            env_get("HARVEST_CACHE_URLS", str(cfg.harvest_cache_urls), env_values)
+        ))
+        cfg.harvest_store_rows = max(0, int(
+            env_get("HARVEST_STORE_ROWS", str(cfg.harvest_store_rows), env_values)
+        ))
+        cfg.exploration_ratio = min(0.5, max(0.0, float(
+            env_get("EXPLORATION_RATIO", str(cfg.exploration_ratio), env_values)
+        )))
+        cfg.recovery_ratio = min(0.5, max(0.0, float(
+            env_get("RECOVERY_RATIO", str(cfg.recovery_ratio), env_values)
+        )))
         cfg.boards_file = Path(
             env_get("BOARDS_FILE", str(cfg.data_dir / "boards.csv"), env_values)
         )
@@ -1327,9 +1355,14 @@ class Config:
             cfg.us_visa_friendly = True
         if getattr(args, "no_robots_check", False):
             cfg.robots_check = False
+        if getattr(args, "no_auto_discover", False):
+            cfg.auto_discover = False
+        if getattr(args, "discover_probes", None) is not None:
+            cfg.discovery_probe_limit = max(0, int(args.discover_probes))
         if getattr(args, "quick", False):
             cfg.max_boards_per_site = 3
             cfg.max_workday_details = 10
+            cfg.discovery_probe_limit = min(cfg.discovery_probe_limit, 3)
             cfg.delay = max(cfg.delay, 0.4)
         return cfg
 
@@ -1362,6 +1395,7 @@ class Client:
         # from "404 / timeout / blocked" (failed) when it updates health.
         self._board_ctx = threading.local()
         self.board_outcomes: dict[tuple[str, str], list[Any]] = {}
+        self.detail_failures: dict[tuple[str, str], int] = {}
         self._outcomes_lock = threading.Lock()
 
     # -- board health bookkeeping ----------------------------------------- #
@@ -1397,6 +1431,26 @@ class Client:
                 return False, ""
             ok_count, fail_count, error = record
             return (ok_count == 0 and fail_count > 0), error
+
+    def board_request_counts(self, site: str, board: str) -> int:
+        """Requests made for one board, including successful cache-free probes."""
+        with self._outcomes_lock:
+            record = self.board_outcomes.get((site, board))
+            return int(record[0] + record[1]) if record else 0
+
+    def note_detail_failure(self, error: str = "") -> None:
+        """Count a per-posting detail failure without failing the whole board."""
+        site = getattr(self._board_ctx, "site", None)
+        board = getattr(self._board_ctx, "board", None)
+        if not site or not board:
+            return
+        with self._outcomes_lock:
+            key = (str(site), str(board))
+            self.detail_failures[key] = self.detail_failures.get(key, 0) + 1
+
+    def detail_failure_count(self, site: str, board: str) -> int:
+        with self._outcomes_lock:
+            return int(self.detail_failures.get((site, board), 0))
 
     def _make_session(self) -> requests.Session:
         retry = Retry(
@@ -2804,10 +2858,10 @@ def fetch_workday(client: Client, board: str, cfg: Config) -> list[Job]:
             status = exc.response.status_code if exc.response is not None else 0
             if status in WORKDAY_DEAD_STATUSES:
                 # 404 = unknown site slug, 422 = wrong data centre or retired
-                # tenant, 403 = blocked.  One message, then stop.
+                # tenant, 403 = blocked.  Raise so the board is recorded as
+                # failed/disabled instead of looking like a healthy empty board.
                 reason = WORKDAY_STATUS_REASONS.get(status, "rejected")
-                print(f"    [workday] {board}: unavailable ({status} - {reason})")
-                return []
+                raise RuntimeError(f"unavailable ({status} - {reason})")
             print(f"    [workday] {board} search {term!r}: {exc}")
             continue
         except Exception as exc:  # noqa: BLE001
@@ -2833,16 +2887,24 @@ def fetch_workday(client: Client, board: str, cfg: Config) -> list[Job]:
         if title_related(posting.get("title", "") or "")
     ][: cfg.max_workday_details]
 
-    def fetch_detail(item: tuple[str, dict[str, Any]]) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    def fetch_detail(item: tuple[str, dict[str, Any]]) -> tuple[str, dict[str, Any], dict[str, Any] | None, str]:
         path, posting = item
-        try:
-            detail = client.get_json_cached(base + path).get("jobPostingInfo", {}) or {}
-        except Exception as exc:  # noqa: BLE001
-            print(f"    [workday] {board} detail {path}: {exc}")
-            detail = {}
-        return path, posting, detail
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                detail = client.get_json_cached(base + path).get("jobPostingInfo", {}) or {}
+                return path, posting, detail, ""
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(0.4)
+        error = str(last_exc or "detail fetch failed")
+        note = getattr(client, "note_detail_failure", None)
+        if note is not None:
+            note(error)
+        return path, posting, None, error
 
-    details: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    details: list[tuple[str, dict[str, Any], dict[str, Any], str]] = []
     if related:
         # Detail pages are independent, so fetch them concurrently instead of
         # paying one round trip per posting.
@@ -2851,7 +2913,15 @@ def fetch_workday(client: Client, board: str, cfg: Config) -> list[Job]:
         ) as pool:
             details = list(pool.map(fetch_detail, related))
 
-    for path, posting, detail in details:
+    detail_errors = [err for _, _, detail, err in details if detail is None and err]
+    if detail_errors:
+        sample = detail_errors[0]
+        extra = f" (+{len(detail_errors) - 1} more)" if len(detail_errors) > 1 else ""
+        print(f"    [workday] {board}: {len(detail_errors)} detail fetch(es) failed{extra}: {sample}")
+
+    for path, posting, detail, _err in details:
+        if detail is None:
+            detail = {}
         country_hint = ""
         country_block = detail.get("country") or {}
         if isinstance(country_block, dict):
@@ -3758,12 +3828,9 @@ def fetch_cutshort(
 # ones automatically after the first run.
 EXTRA_SEED_BOARDS: dict[str, list[str]] = {
     "workday": [
-        "walmart.wd5.myworkdayjobs.com/WalmartExternal",
         "target.wd5.myworkdayjobs.com/targetcareers",
         "paypal.wd1.myworkdayjobs.com/jobs",
         "mastercard.wd1.myworkdayjobs.com/CorporateCareers",
-        "dell.wd1.myworkdayjobs.com/External",
-        "wellsfargo.wd1.myworkdayjobs.com/WellsFargoJobs",
         "blackrock.wd1.myworkdayjobs.com/BlackRock_Professional",
         "autodesk.wd1.myworkdayjobs.com/Ext",
         "workday.wd5.myworkdayjobs.com/Workday",
@@ -3860,6 +3927,7 @@ def discover_boards(
     cfg: Config,
     known: dict[str, list[str]],
     names: list[str],
+    limit: int | None = None,
 ) -> dict[str, list[str]]:
     """Probe each company on every supported ATS and keep boards with jobs.
 
@@ -3870,6 +3938,8 @@ def discover_boards(
     known_keys = {
         (site, board.lower()) for site, items in known.items() for board in items
     }
+    if client.store is not None:
+        known_keys.update(client.store.candidate_keys())
     tasks: list[tuple[str, str]] = []
     for name in names:
         for slug in company_slugs(name):
@@ -3884,6 +3954,10 @@ def discover_boards(
                     if key in known_keys or key in AGGREGATOR_BOARDS:
                         continue
                     tasks.append((site, variant))
+
+    probe_cap = cfg.discovery_probe_limit if limit is None else limit
+    if probe_cap is not None:
+        tasks = tasks[: max(0, int(probe_cap))]
 
     def probe(task: tuple[str, str]) -> tuple[str, str] | None:
         site, slug = task
@@ -3910,6 +3984,244 @@ def discover_boards(
             seen.add(key)
             found.setdefault(site, []).append(slug)
     return found
+
+
+def harvest_jobs_into_registry(
+    jobs: Iterable[Job],
+    cfg: Config,
+    store: StateStore | None,
+    source: str = "fetched",
+) -> dict[str, int]:
+    """Register companies and board candidates from job/apply URLs.
+
+    This runs on every fetched row, not only the rows that survive the final
+    filters: a rejected row can still reveal an employer's real ATS board.
+    """
+    stats = {"companies": 0, "candidates": 0}
+    if store is None:
+        return stats
+    seen_companies: set[str] = set()
+    seen_boards: set[tuple[str, str]] = set()
+    for job in jobs:
+        company = (job.company or "").strip()
+        if company and company.lower() not in seen_companies:
+            domain = ""
+            for url in (job.apply_url, job.job_url, job.source_page):
+                host = urlparse(url or "").netloc.lower()
+                if host:
+                    domain = host
+                    break
+            store.upsert_company(
+                company,
+                source=source,
+                discovery_source=source,
+                domain=domain,
+                confidence=0.7,
+            )
+            seen_companies.add(company.lower())
+            stats["companies"] += 1
+        for url in (job.apply_url, job.job_url, job.source_page):
+            mapped = board_key_from_url(url or "")
+            if not mapped:
+                continue
+            site, board = mapped
+            key = (site, board.lower())
+            if (
+                not board
+                or site not in BOARD_SITES
+                or site not in cfg.sites
+                or key in AGGREGATOR_BOARDS
+                or key in seen_boards
+            ):
+                continue
+            store.upsert_board_candidate(
+                site, board, company=company, source=source, confidence=0.9
+            )
+            seen_boards.add(key)
+            stats["candidates"] += 1
+    return stats
+
+
+def harvest_stored_data_into_registry(client: Client, cfg: Config) -> dict[str, int]:
+    """Build the company/board backlog from data we already have offline.
+
+    No search engine or extra crawl is involved: stored job rows, cached raw
+    payloads and the company seed file are mined for employer names and ATS
+    URLs.  Candidates wait in ``board_candidates`` until a polite probe proves
+    they return jobs.
+    """
+    stats = {"companies": 0, "candidates": 0}
+    store = client.store
+    if store is None or not cfg.auto_discover:
+        return stats
+
+    seen_companies: set[str] = set()
+    seen_boards: set[tuple[str, str]] = set()
+
+    def add_company(name: str, source: str, confidence: float) -> None:
+        label = (name or "").strip()
+        key = label.lower()
+        if not label or key in seen_companies:
+            return
+        seen_companies.add(key)
+        store.upsert_company(
+            label, source=source, discovery_source=source, confidence=confidence
+        )
+        stats["companies"] += 1
+
+    def add_board(site: str, board: str, company: str, source: str, confidence: float) -> None:
+        key = (site.lower(), board.lower())
+        if (
+            not board
+            or site not in BOARD_SITES
+            or site not in cfg.sites
+            or key in AGGREGATOR_BOARDS
+            or key in seen_boards
+        ):
+            return
+        seen_boards.add(key)
+        store.upsert_board_candidate(
+            site, board, company=company, source=source, confidence=confidence
+        )
+        stats["candidates"] += 1
+
+    for row in store.stored_job_rows(cfg.harvest_store_rows):
+        company = str(row.get("company") or "").strip()
+        add_company(company, "state_db", 0.6)
+        for url in (str(row.get("apply_url") or ""), str(row.get("job_url") or "")):
+            mapped = board_key_from_url(url)
+            if mapped:
+                add_board(mapped[0], mapped[1], company, "state_db", 0.85)
+        site = str(row.get("site") or "").lower()
+        board = str(row.get("board") or "").strip()
+        if site and board:
+            add_board(site, board, company, "state_db", 0.75)
+
+    for url in store.cached_urls(cfg.harvest_cache_urls):
+        mapped = board_key_from_url(url)
+        if mapped:
+            add_board(mapped[0], mapped[1], "", "raw_cache", 0.95)
+
+    company_file = cfg.data_dir / "companies.txt"
+    if company_file.is_file():
+        for name in load_company_names(company_file):
+            add_company(name, "company_seed", 0.8)
+            slug_budget = max(50, cfg.discovery_probe_limit * 5)
+            for slug in company_slugs(name):
+                for site in DISCOVERY_SITES:
+                    if site not in cfg.sites or len(seen_boards) >= slug_budget:
+                        break
+                    variant = slug.capitalize() if site == "smartrecruiters" else slug
+                    add_board(site, variant, name, "company_seed", 0.6)
+    return stats
+
+
+def probe_candidate_boards(
+    client: Client,
+    cfg: Config,
+    boards: dict[str, list[str]],
+) -> tuple[int, int]:
+    """Probe a capped batch of pending candidates; promote only live boards."""
+    store = client.store
+    if (
+        store is None
+        or not cfg.auto_discover
+        or cfg.discovery_probe_limit <= 0
+    ):
+        return 0, 0
+    pending = store.pending_candidates(limit=cfg.discovery_probe_limit)
+    targets = [
+        row for row in pending
+        if row["site"] in cfg.sites
+        and row["site"] in BOARD_SITES
+        and (row["site"].lower(), row["board"].lower()) not in AGGREGATOR_BOARDS
+    ]
+    if not targets:
+        return 0, 0
+
+    def probe(row: dict[str, Any]) -> tuple[dict[str, Any], bool, str]:
+        site, board = str(row["site"]), str(row["board"])
+        client.begin_board("discover", f"{site}/{board}")
+        url = probe_url_for(site, board)
+        if not url:
+            return row, False, "no probe URL"
+        try:
+            if site == "workday":
+                data = client.post_json(url, {
+                    "appliedFacets": {},
+                    "limit": 20,
+                    "offset": 0,
+                    "searchText": "engineer",
+                })
+                has_jobs = bool(data.get("jobPostings"))
+            elif site == "binary":
+                page = client.get(url).text
+                has_jobs = bool(
+                    _json_object_after(binary_flight_text(page), "initialData")
+                )
+            elif site in {"greenhouse", "lever", "ashby", "workable", "smartrecruiters"}:
+                has_jobs = _discovery_has_jobs(site, client.get_json(url))
+            else:
+                client.get(url)
+                has_jobs = True
+        except Exception as exc:  # noqa: BLE001 - a miss is the normal case
+            return row, False, str(exc)
+        return row, has_jobs, ""
+
+    results: list[tuple[dict[str, Any], bool, str]] = []
+    workers = max(1, min(cfg.workers, len(targets)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results.extend(pool.map(probe, targets))
+
+    promoted = 0
+    dead = 0
+    for row, ok, error in results:
+        site, board = str(row["site"]), str(row["board"])
+        store.record_candidate_probe(site, board, ok, error=error)
+        bucket = boards.setdefault(site, [])
+        if ok:
+            if board not in bucket:
+                bucket.append(board)
+                promoted += 1
+        else:
+            dead += 1
+    return promoted, dead
+
+
+SOURCE_YIELD_COLUMNS = [
+    "RUN_ID", "SITE", "BOARD", "QUERY", "COMPANY_KEY", "SCRAPED", "KEPT",
+    "UNIQUE_COMPANIES", "APPLY_LINKS", "DETAIL_FAILURES", "REQUESTS",
+    "DURATION_SECONDS", "ERROR",
+]
+
+
+def write_source_yield_csv(path: Path, rows: Iterable[dict[str, Any]]) -> Path:
+    """Export the telemetry that drives board budgets and query tuning."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.DictWriter(
+            handle, fieldnames=SOURCE_YIELD_COLUMNS, extrasaction="ignore"
+        )
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({
+                "RUN_ID": row.get("run_id", ""),
+                "SITE": row.get("site", ""),
+                "BOARD": row.get("board", ""),
+                "QUERY": row.get("query", ""),
+                "COMPANY_KEY": row.get("company_key", ""),
+                "SCRAPED": row.get("scraped", 0),
+                "KEPT": row.get("kept", 0),
+                "UNIQUE_COMPANIES": row.get("unique_companies", 0),
+                "APPLY_LINKS": row.get("apply_links", 0),
+                "DETAIL_FAILURES": row.get("detail_failures", 0),
+                "REQUESTS": row.get("requests", 0),
+                "DURATION_SECONDS": round(
+                    float(row.get("duration_seconds") or row.get("duration") or 0), 3
+                ),
+                "ERROR": row.get("error", ""),
+            })
+    return path
 
 
 GOOGLE_HOST_SUFFIXES = (
@@ -4148,7 +4460,7 @@ def dedupe(jobs: list[Job]) -> list[Job]:
 
 def company_key(company: str) -> str:
     """Normalise an employer name so case / punctuation do not split groups."""
-    return re.sub(r"[^a-z0-9]+", " ", (company or "").lower()).strip()
+    return normalize_company_key(company)
 
 
 def best_per_company(jobs: list[Job]) -> list[Job]:
@@ -5069,6 +5381,19 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--no-auto-discover",
+        action="store_true",
+        help=(
+            "Do not harvest companies/board candidates from stored data or "
+            "probe new candidates this run"
+        ),
+    )
+    parser.add_argument(
+        "--discover-probes",
+        type=int,
+        help="Max new board candidates to probe this run (default 20)",
+    )
+    parser.add_argument(
         "--check-boards",
         action="store_true",
         help=(
@@ -5161,6 +5486,16 @@ def main(argv: list[str] | None = None) -> int:
     console.print()
 
     client = Client(cfg)
+    run_id = 0
+    if client.store is not None:
+        run_id = client.store.begin_run(
+            iso_utc(started),
+            notes=(
+                f"auto_discover={int(cfg.auto_discover)}, "
+                f"discovery_probe_limit={cfg.discovery_probe_limit}, "
+                f"max_boards_per_site={cfg.max_boards_per_site}"
+            ),
+        )
 
     # 1. Board list ----------------------------------------------------------
     # Boards come from the curated seed packs and the on-disk cache.  No
@@ -5178,11 +5513,30 @@ def main(argv: list[str] | None = None) -> int:
     if getattr(args, "discover", False):
         console.rule("[1/4] Discovering boards from companies.txt")
         company_names = load_company_names(cfg.data_dir / "companies.txt")
-        discovered = discover_boards(client, cfg, boards, company_names)
+        if client.store is not None:
+            for name in company_names:
+                client.store.upsert_company(
+                    name, source="company_seed", discovery_source="discover",
+                    confidence=0.8,
+                )
+        discovered = discover_boards(
+            client, cfg, boards, company_names, limit=cfg.discovery_probe_limit
+        )
         added = 0
         for site, found_boards in discovered.items():
             bucket = boards.setdefault(site, [])
             for found_board in found_boards:
+                if client.store is not None:
+                    client.store.upsert_board_candidate(
+                        site, found_board, source="discover", confidence=0.9,
+                        status="active",
+                    )
+                    client.store.record_candidate_probe(
+                        site, found_board, True, jobs=1
+                    )
+                    client.store.upsert_board(
+                        site, found_board, source="discover", reenable=True
+                    )
                 if found_board not in bucket:
                     bucket.append(found_board)
                     added += 1
@@ -5241,6 +5595,23 @@ def main(argv: list[str] | None = None) -> int:
         console.print(f"    Report: {report_path}")
         return 0
 
+    # Self-evolving step: mine data we already have for companies and boards,
+    # then probe a small capped batch.  Candidates never enter the scrape list
+    # until a probe shows the board actually returns jobs.
+    discovery_stats = {"companies": 0, "candidates": 0}
+    promoted_candidates = dead_candidates = 0
+    if cfg.auto_discover and client.store is not None:
+        discovery_stats = harvest_stored_data_into_registry(client, cfg)
+        promoted_candidates, dead_candidates = probe_candidate_boards(
+            client, cfg, boards
+        )
+        console.print(
+            f"    [dim]Registry: +{discovery_stats['companies']} company(ies), "
+            f"+{discovery_stats['candidates']} board candidate(s); "
+            f"probed {promoted_candidates + dead_candidates}, "
+            f"promoted {promoted_candidates}[/dim]"
+        )
+
     # If a board has been scanned in the past 3 runs, skip it for at least the
     # next 2 runs (cool-down). We look back through run history.
     def _should_skip_board(site: str, board: str, hist: RunHistory) -> bool:
@@ -5268,29 +5639,54 @@ def main(argv: list[str] | None = None) -> int:
         # and we need to enforce cooldown of >=2 runs - skip if seen in past 3 runs
         return False
 
-    scrape_lists = {}
+    scrape_lists: dict[str, list[str]] = {}
     health_skipped = 0
+    budget_totals = {"proven": 0, "exploration": 0, "recovery": 0, "skipped": 0}
     for site in cfg.sites:
-        candidates = boards.get(site, [])
+        candidates = list(boards.get(site, []))
         if client.store is not None and site in BOARD_SITES:
-            due_board = []
+            # The budget selects healthy, cooldown and exploration boards; only
+            # disabled boards are removed here so a backing-off board can still
+            # use its small recovery slot.
+            meta = client.store.board_meta(site)
+            enabled_boards = []
             for board in candidates:
-                if client.store.is_due(site, board):
-                    due_board.append(board)
+                row = meta.get(board, {})
+                if int(row.get("enabled", 1) or 0):
+                    enabled_boards.append(board)
                 else:
                     health_skipped += 1
-            candidates = due_board
+            pending = client.store.pending_candidates(
+                site, limit=cfg.max_boards_per_site
+            )
+            candidates, used = client.store.select_boards_for_run(
+                site,
+                enabled_boards,
+                cfg.max_boards_per_site,
+                exploration_boards=pending,
+                exploration_ratio=cfg.exploration_ratio,
+                recovery_ratio=cfg.recovery_ratio,
+            )
+            for key in budget_totals:
+                budget_totals[key] += int(used.get(key, 0))
+        else:
+            candidates = candidates[: cfg.max_boards_per_site]
         filtered = []
         for board in candidates:
             if _should_skip_board(site, board, history):
                 continue
             filtered.append(board)
-            if len(filtered) >= cfg.max_boards_per_site:
-                break
         scrape_lists[site] = filtered
     if health_skipped:
         console.print(
-            f"    [dim]Skipped {health_skipped} disabled / backing-off board(s)[/dim]"
+            f"    [dim]Skipped {health_skipped} disabled board(s)[/dim]"
+        )
+    if client.store is not None:
+        console.print(
+            "    [dim]Board budget: "
+            f"{budget_totals['proven']} proven, "
+            f"{budget_totals['exploration']} exploration, "
+            f"{budget_totals['recovery']} recovery[/dim]"
         )
 
     # 3. Scrape --------------------------------------------------------------
@@ -5360,10 +5756,27 @@ def main(argv: list[str] | None = None) -> int:
         # row are allowed to close missing jobs in the state store, so a
         # transient failure never looks like "every job was removed".
         board_yield: dict[tuple[str, str], int] = {}
+        source_stats: dict[tuple[str, str, str], dict[str, Any]] = {}
+        board_started: dict[tuple[str, str], float] = {}
+
+        def add_source_stat(
+            site: str, board: str, query: str = "", **values: Any
+        ) -> None:
+            row = source_stats.setdefault(
+                (site, board, query),
+                {"site": site, "board": board, "query": query},
+            )
+            for key, value in values.items():
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    row[key] = float(row.get(key, 0)) + float(value)
+                else:
+                    row[key] = value
+
         if board_tasks:
             def run_board(site: str, board: str) -> list[Job]:
                 # Tag the worker thread so Client can attribute HTTP results to
                 # this board even though the fetcher swallows its exceptions.
+                board_started[(site, board)] = time.monotonic()
                 client.begin_board(site, board)
                 return fetchers[site](board)
 
@@ -5389,12 +5802,30 @@ def main(argv: list[str] | None = None) -> int:
                     failed, error = client.board_outcome(site, board)
                     if raised and not failed:
                         failed, error = True, error or "unhandled fetch error"
+                    duration = max(
+                        0.0, time.monotonic() - board_started.get(
+                            (site, board), time.monotonic()
+                        )
+                    )
+                    detail_failures = (
+                        client.detail_failure_count(site, board)
+                        if hasattr(client, "detail_failure_count") else 0
+                    )
+                    add_source_stat(
+                        site, board,
+                        scraped=len(jobs),
+                        requests=client.board_request_counts(site, board),
+                        duration=duration,
+                        detail_failures=detail_failures,
+                        error=error if failed else "",
+                    )
                     if client.store is not None and site in BOARD_SITES:
                         client.store.record_board_result(
                             site, board,
                             ok=not failed,
                             jobs=len(jobs),
                             error=error,
+                            duration=duration,
                         )
                     board_yield[(site, board)] = len(jobs)
                     progress.console.print(f"    [dim]{site:11}[/dim] {board}")
@@ -5411,6 +5842,38 @@ def main(argv: list[str] | None = None) -> int:
         kept, stats = enrich_and_filter(fetched, cfg)
         per_site[site] = kept
         stats_by_site[site] = stats
+
+    # Attribute kept rows back to their board so the growth loop can tell a
+    # high-volume zero-yield board from a small board that actually produces.
+    raw_by_board: dict[tuple[str, str], list[Job]] = {}
+    for site, fetched in fetched_by_site.items():
+        for job in fetched:
+            raw_by_board.setdefault(
+                (site, job.board or site), []
+            ).append(job)
+    kept_by_board: dict[tuple[str, str], list[Job]] = {}
+    for site, kept in per_site.items():
+        for job in kept:
+            kept_by_board.setdefault(
+                (site, job.board or site), []
+            ).append(job)
+    for (site, board), jobs in kept_by_board.items():
+        companies = {company_key(job.company) for job in jobs if company_key(job.company)}
+        apply_links = sum(
+            1 for job in jobs if (job.apply_url or "").strip() or (job.form_url or "").strip()
+        )
+        add_source_stat(
+            site, board,
+            kept=len(jobs),
+            unique_companies=len(companies),
+            apply_links=apply_links,
+        )
+        queries: dict[str, int] = {}
+        for job in jobs:
+            if job.matched_title:
+                queries[job.matched_title] = queries.get(job.matched_title, 0) + 1
+        for query, count in queries.items():
+            add_source_stat(site, board, query, kept=count)
 
     # Everything India / remote-India that the strict filters threw away, kept
     # as a browsable CSV so a rejected role can still be reconsidered.
@@ -5451,11 +5914,13 @@ def main(argv: list[str] | None = None) -> int:
     # --- Tier 3.1: persistent seen-jobs state + delta ---------------------- #
     # Harvest employer ATS links out of the rows we just scraped, so the next
     # run can scrape those boards directly (free coverage, no search credits).
-    harvested = harvest_boards_from_jobs(
-        [job for site_jobs in fetched_by_site.values() for job in site_jobs],
-        cfg,
-        client.store,
+    fetched_rows = [
+        job for site_jobs in fetched_by_site.values() for job in site_jobs
+    ]
+    registry_stats = harvest_jobs_into_registry(
+        fetched_rows, cfg, client.store, source="fetched"
     )
+    harvested = harvest_boards_from_jobs(fetched_rows, cfg, client.store)
     for site, boards_found in harvested.items():
         bucket = boards.setdefault(site, [])
         for board in boards_found:
@@ -5493,6 +5958,68 @@ def main(argv: list[str] | None = None) -> int:
         for job in all_jobs:
             job.is_new = job.fingerprint in new_fingerprints
         new_jobs = [job for job in all_jobs if job.is_new]
+
+        # Refresh the company registry with this run's raw sightings and kept
+        # roles.  Opening counts come from the freshly synced jobs table.
+        observations: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for (site, board), jobs in raw_by_board.items():
+            for job in jobs:
+                key = company_key(job.company)
+                if not key:
+                    continue
+                record = observations.setdefault(
+                    (key, site, board),
+                    {"company": job.company, "site": site, "board": board,
+                     "source": "fetched", "seen": 0, "kept": 0},
+                )
+                record["seen"] += 1
+        for (site, board), jobs in kept_by_board.items():
+            for job in jobs:
+                key = company_key(job.company)
+                if not key:
+                    continue
+                record = observations.setdefault(
+                    (key, site, board),
+                    {"company": job.company, "site": site, "board": board,
+                     "source": "fetched", "seen": 0, "kept": 0},
+                )
+                record["kept"] += 1
+        try:
+            client.store.update_company_observations(
+                observations.values(), seen_at=iso_utc(started)
+            )
+        except Exception as exc:  # noqa: BLE001 - state must never lose the scrape
+            print(f"    ! company registry update failed: {exc}")
+
+    # Source telemetry is written even with --no-state-db so the CSV can still
+    # be inspected; the DB copy is what future budget decisions read.
+    source_rows: list[dict[str, Any]] = []
+    for row in source_stats.values():
+        item = dict(row)
+        item["run_id"] = run_id
+        item["duration_seconds"] = float(item.get("duration") or 0)
+        source_rows.append(item)
+        if client.store is not None:
+            try:
+                client.store.record_source_stats(
+                    run_id,
+                    str(item.get("site") or ""),
+                    str(item.get("board") or ""),
+                    query=str(item.get("query") or ""),
+                    scraped=int(item.get("scraped") or 0),
+                    kept=int(item.get("kept") or 0),
+                    unique_companies=int(item.get("unique_companies") or 0),
+                    apply_links=int(item.get("apply_links") or 0),
+                    detail_failures=int(item.get("detail_failures") or 0),
+                    requests=int(item.get("requests") or 0),
+                    duration=float(item.get("duration") or 0),
+                    error=str(item.get("error") or ""),
+                )
+            except Exception as exc:  # noqa: BLE001 - telemetry is non-fatal
+                print(f"    ! source telemetry update failed: {exc}")
+    source_yield_path = write_source_yield_csv(
+        cfg.out_dir / "source_yield.csv", source_rows
+    )
 
     # Stamp the apply list so each run keeps its own copy instead of overwriting.
     apply_list_name = f"apply_list-{started.strftime('%Y%m%d-%H%M%S')}.csv"
@@ -5590,6 +6117,20 @@ def main(argv: list[str] | None = None) -> int:
             )
             or "(none)",
         ),
+        ("Auto discovery", str(cfg.auto_discover)),
+        (
+            "Company registry",
+            f"+{registry_stats['companies']} companies, "
+            f"+{registry_stats['candidates']} board candidates, "
+            f"{promoted_candidates} promoted / {dead_candidates} dead probes",
+        ),
+        (
+            "Board budget",
+            f"{budget_totals['proven']} proven, "
+            f"{budget_totals['exploration']} exploration, "
+            f"{budget_totals['recovery']} recovery",
+        ),
+        ("Source yield report", str(source_yield_path.resolve())),
     ]
     for host, verdict in robots_findings:
         run_info.append((f"robots.txt - {host}", verdict))
@@ -5630,11 +6171,28 @@ def main(argv: list[str] | None = None) -> int:
         "boards_harvested": {
             site: list(boards_found) for site, boards_found in harvested.items()
         },
+        "growth": {
+            "companies_registered": registry_stats["companies"],
+            "candidates_queued": registry_stats["candidates"],
+            "candidates_promoted": promoted_candidates,
+            "candidates_dead": dead_candidates,
+            "board_budget": dict(budget_totals),
+        },
         "sites": list(cfg.sites),
         "boards_scanned": {
             site: list(scrape_lists.get(site, [])) for site in cfg.sites
         },
     })
+    if client.store is not None and run_id:
+        client.store.finish_run(
+            run_id,
+            iso_utc(finished),
+            jobs_seen=sync_result.seen,
+            jobs_new=len(sync_result.new),
+            jobs_closed=len(sync_result.closed),
+            jobs_changed=len(sync_result.changed),
+            notes=f"validation={validation.status}, jobs_kept={len(all_jobs)}",
+        )
 
     # 5. Summary -------------------------------------------------------------
     console.rule("[4/4] Done")
@@ -5719,6 +6277,13 @@ def main(argv: list[str] | None = None) -> int:
                 for site, boards_found in sorted(harvested.items())
             )
         )
+    if cfg.auto_discover:
+        console.print(
+            f"    Growth: +{registry_stats['companies']} companies, "
+            f"+{registry_stats['candidates']} candidates, "
+            f"{promoted_candidates} board(s) promoted"
+        )
+    console.print(f"    Source yield: {source_yield_path}")
     console.print(f"    Apply list: {apply_list_path}")
     console.print(f"    Top 10 today: {top10_path}")
     console.print(

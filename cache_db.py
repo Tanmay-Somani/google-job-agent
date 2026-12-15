@@ -52,6 +52,16 @@ def job_fingerprint(
     return hashlib.sha1(f"{site}\n{ident}".encode("utf-8")).hexdigest()
 
 
+def normalize_company_key(name: str) -> str:
+    """Normalised identity for a company, shared by the registry and jobs.
+
+    The ATS discoveries and the job rows use the same key so a company found
+    through an apply URL is recognised when the same employer later appears in
+    a job row (case and punctuation do not split the registry).
+    """
+    return re.sub(r"[^a-z0-9]+", " ", (name or "").lower()).strip()
+
+
 def content_key(company: str, title: str) -> str:
     """Stable company+title identity, independent of the board's posting id.
 
@@ -249,10 +259,103 @@ class StateStore:
                     parsed_at  TEXT NOT NULL,
                     PRIMARY KEY (site, board)
                 );
+
+                -- Growth layer.  Companies and board candidates are discovered
+                -- from stored data (jobs, apply URLs, raw cache) and promoted
+                -- only after a probe proves they return jobs.  Nothing here is
+                -- destructive: dead boards are marked, never deleted.
+                CREATE TABLE IF NOT EXISTS companies (
+                    company_key      TEXT PRIMARY KEY,
+                    name             TEXT NOT NULL DEFAULT '',
+                    aliases          TEXT NOT NULL DEFAULT '[]',
+                    domain           TEXT NOT NULL DEFAULT '',
+                    source           TEXT NOT NULL DEFAULT '',
+                    discovery_source TEXT NOT NULL DEFAULT '',
+                    confidence       REAL NOT NULL DEFAULT 0.5,
+                    status           TEXT NOT NULL DEFAULT 'active',
+                    board_count      INTEGER NOT NULL DEFAULT 0,
+                    opening_count    INTEGER NOT NULL DEFAULT 0,
+                    kept_count       INTEGER NOT NULL DEFAULT 0,
+                    first_seen       TEXT NOT NULL,
+                    last_seen        TEXT NOT NULL,
+                    notes            TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_companies_status
+                    ON companies (status);
+
+                CREATE TABLE IF NOT EXISTS board_candidates (
+                    site          TEXT NOT NULL,
+                    board         TEXT NOT NULL,
+                    company_key   TEXT NOT NULL DEFAULT '',
+                    name          TEXT NOT NULL DEFAULT '',
+                    source        TEXT NOT NULL DEFAULT '',
+                    confidence    REAL NOT NULL DEFAULT 0.5,
+                    status        TEXT NOT NULL DEFAULT 'pending',
+                    first_seen    TEXT NOT NULL,
+                    last_seen     TEXT NOT NULL,
+                    last_probe_at TEXT,
+                    probe_error   TEXT NOT NULL DEFAULT '',
+                    probes        INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (site, board)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_candidates_status
+                    ON board_candidates (status, confidence);
+
+                CREATE TABLE IF NOT EXISTS source_stats (
+                    run_id           INTEGER NOT NULL,
+                    site             TEXT NOT NULL,
+                    board            TEXT NOT NULL DEFAULT '',
+                    query            TEXT NOT NULL DEFAULT '',
+                    company_key      TEXT NOT NULL DEFAULT '',
+                    scraped          INTEGER NOT NULL DEFAULT 0,
+                    kept             INTEGER NOT NULL DEFAULT 0,
+                    unique_companies INTEGER NOT NULL DEFAULT 0,
+                    apply_links      INTEGER NOT NULL DEFAULT 0,
+                    detail_failures  INTEGER NOT NULL DEFAULT 0,
+                    requests         INTEGER NOT NULL DEFAULT 0,
+                    duration_seconds REAL NOT NULL DEFAULT 0,
+                    error            TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (run_id, site, board, query, company_key)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_source_stats_run
+                    ON source_stats (run_id, site, board);
                 """
+            )
+            # Existing databases predate the health/growth columns.  Add them
+            # in place instead of forcing a destructive rebuild.
+            self._ensure_columns("boards", {
+                "status": "TEXT NOT NULL DEFAULT 'active'",
+                "manual": "INTEGER NOT NULL DEFAULT 0",
+                "last_probe_at": "TEXT",
+                "probes": "INTEGER NOT NULL DEFAULT 0",
+                "yield_30d": "INTEGER NOT NULL DEFAULT 0",
+                "requests_30d": "INTEGER NOT NULL DEFAULT 0",
+                "avg_duration": "REAL NOT NULL DEFAULT 0",
+            })
+            self._conn.execute(
+                "UPDATE boards SET status = 'disabled' "
+                "WHERE enabled = 0 AND status = 'active'"
             )
             self._conn.commit()
             self._backfill_content()
+
+    def _ensure_columns(
+        self, table: str, columns: dict[str, str]
+    ) -> None:
+        """Add missing columns to an older database without rebuilding it."""
+        with self._lock:
+            existing = {
+                str(row[1])
+                for row in self._conn.execute(f"PRAGMA table_info({table})")
+            }
+            for name, definition in columns.items():
+                if name not in existing:
+                    self._conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {name} {definition}"
+                    )
 
     def _backfill_content(self) -> None:
         """Seed ``job_content`` from the job history exactly once.
@@ -330,15 +433,25 @@ class StateStore:
         if not site or not board:
             return
         now = _iso()
+        manual = 1 if source == "manual" else 0
         self._execute(
             """
-            INSERT INTO boards (site, board, source, first_seen, last_seen, enabled)
-            VALUES (?, ?, ?, ?, ?, 1)
+            INSERT INTO boards (
+                site, board, source, first_seen, last_seen, enabled,
+                status, manual
+            ) VALUES (?, ?, ?, ?, ?, 1, 'active', ?)
             ON CONFLICT(site, board) DO UPDATE SET
                 last_seen = excluded.last_seen,
-                enabled = CASE WHEN ? = 1 THEN 1 ELSE boards.enabled END
+                source = CASE WHEN ? = 'manual' THEN excluded.source
+                              ELSE boards.source END,
+                manual = CASE WHEN ? = 1 THEN 1 ELSE boards.manual END,
+                enabled = CASE WHEN ? = 1 THEN 1 ELSE boards.enabled END,
+                status = CASE WHEN ? = 1 THEN 'active' ELSE boards.status END
             """,
-            (site, board, source, now, now, 1 if reenable else 0),
+            (
+                site, board, source, now, now, manual,
+                source, manual, 1 if reenable else 0, 1 if reenable else 0,
+            ),
         )
 
     def upsert_boards(
@@ -381,12 +494,20 @@ class StateStore:
                       AND j.board = boards.board
                       AND j.first_seen >= ?
                 ) DESC,
+                CASE status
+                    WHEN 'active' THEN 0
+                    WHEN 'degraded' THEN 1
+                    WHEN 'cooldown' THEN 2
+                    ELSE 3
+                END ASC,
+                manual DESC,
                 CASE
                     WHEN last_error IS NOT NULL
                      AND (last_ok IS NULL OR last_error > last_ok)
                     THEN 1 ELSE 0
                 END ASC,
                 fail_count ASC,
+                yield_30d DESC,
                 yield_7d DESC,
                 board COLLATE NOCASE
             """,
@@ -397,7 +518,9 @@ class StateStore:
     def board_meta(self, site: str) -> dict[str, dict[str, Any]]:
         rows = self._rows(
             """
-            SELECT board, yield_7d, ok_count, fail_count, next_fetch_at, enabled
+            SELECT board, yield_7d, yield_30d, ok_count, fail_count,
+                   requests_30d, avg_duration, next_fetch_at, enabled,
+                   status, manual
             FROM boards WHERE site = ?
             """,
             (site,),
@@ -425,6 +548,142 @@ class StateStore:
         next_fetch = _parse(row["next_fetch_at"])
         return next_fetch is None or next_fetch <= (now or _now())
 
+    def select_boards_for_run(
+        self,
+        site: str,
+        candidates: Iterable[str],
+        cap: int,
+        *,
+        exploration_boards: Iterable[str | dict[str, Any]] = (),
+        exploration_ratio: float = 0.2,
+        recovery_ratio: float = 0.1,
+        now: datetime | None = None,
+    ) -> tuple[list[str], dict[str, int]]:
+        """Pick boards with a proven / exploration / recovery budget.
+
+        Proven boards are ordered by kept jobs per request, not raw volume.
+        New candidates get a small exploration slot so they can prove
+        themselves, and backing-off boards get a recovery slot.  Unused slots
+        roll back to the proven pool, so a quiet week never wastes budget.
+        """
+        cap = max(0, int(cap))
+        wanted = list(dict.fromkeys(
+            value for value in (str(item).strip() for item in (candidates or []))
+            if value
+        ))
+        if cap == 0 or not wanted:
+            return [], {"proven": 0, "exploration": 0, "recovery": 0, "skipped": 0}
+
+        moment = now or _now()
+        meta = self.board_meta(site)
+        cutoff = _iso(moment - timedelta(days=30))
+        kept_rows = self._rows(
+            "SELECT board, COUNT(*) AS n FROM jobs WHERE site = ? "
+            "AND first_seen >= ? GROUP BY board",
+            (site, cutoff),
+        )
+        kept = {
+            str(row["board"]): int(row["n"] or 0) for row in kept_rows
+        }
+
+        exploration_confidence: dict[str, float] = {}
+        for item in exploration_boards:
+            if isinstance(item, dict):
+                board = str(item.get("board") or "").strip()
+                confidence = float(item.get("confidence") or 0.5)
+            else:
+                board, confidence = str(item).strip(), 0.5
+            if board:
+                exploration_confidence[board.lower()] = max(
+                    exploration_confidence.get(board.lower(), 0.0), confidence
+                )
+
+        proven: list[str] = []
+        recovery: list[str] = []
+        exploration: list[str] = []
+        skipped = 0
+        for board in wanted:
+            row = meta.get(board)
+            if row:
+                if not int(row["enabled"] or 0):
+                    skipped += 1
+                    continue
+                next_fetch = _parse(row["next_fetch_at"])
+                recovering = str(row["status"] or "") in {"cooldown", "degraded"}
+                if next_fetch and next_fetch > moment and not recovering:
+                    skipped += 1
+                    continue
+            else:
+                recovering = False
+            if board.lower() in exploration_confidence:
+                exploration.append(board)
+            elif recovering:
+                recovery.append(board)
+            else:
+                # Unknown boards (not registered yet) and healthy boards both
+                # land in the proven pool; the yield sort below decides them.
+                proven.append(board)
+
+        def cost(board: str) -> float:
+            row = meta.get(board, {})
+            requests = int(row.get("requests_30d") or 0) or (
+                int(row.get("ok_count") or 0) + int(row.get("fail_count") or 0)
+            )
+            return max(1, requests)
+
+        proven.sort(key=lambda board: (
+            -int((meta.get(board) or {}).get("manual") or 0),
+            kept.get(board, 0) == 0,
+            -kept.get(board, 0) / cost(board),
+            int((meta.get(board) or {}).get("fail_count") or 0),
+            board.lower(),
+        ))
+        exploration.sort(key=lambda board: (
+            -exploration_confidence.get(board.lower(), 0.5), board.lower()
+        ))
+        recovery.sort(key=lambda board: (
+            str((meta.get(board) or {}).get("next_fetch_at") or ""),
+            int((meta.get(board) or {}).get("fail_count") or 0),
+            board.lower(),
+        ))
+
+        if cap < 5:
+            exploration_target = 1 if cap >= 3 else 0
+            proven_target = cap - exploration_target
+            recovery_target = 0
+        else:
+            exploration_target = min(cap - 1, int(cap * max(0.0, exploration_ratio)))
+            recovery_target = min(
+                cap - exploration_target - 1,
+                int(cap * max(0.0, recovery_ratio)),
+            )
+            proven_target = cap - exploration_target - recovery_target
+
+        selected: list[str] = []
+        used = {"proven": 0, "exploration": 0, "recovery": 0}
+        for name, pool, target in (
+            ("proven", proven, proven_target),
+            ("exploration", exploration, exploration_target),
+            ("recovery", recovery, recovery_target),
+        ):
+            take = pool[:target]
+            del pool[:target]
+            selected.extend(take)
+            used[name] = len(take)
+
+        for name, pool in (
+            ("proven", proven), ("exploration", exploration), ("recovery", recovery)
+        ):
+            room = cap - len(selected)
+            if room <= 0:
+                break
+            take = pool[:room]
+            del pool[:room]
+            selected.extend(take)
+            used[name] += len(take)
+        used["skipped"] = skipped
+        return selected, used
+
     def record_board_result(
         self,
         site: str,
@@ -432,6 +691,7 @@ class StateStore:
         ok: bool,
         jobs: int = 0,
         error: str = "",
+        duration: float = 0.0,
     ) -> None:
         """Update health and yield after a board fetch.
 
@@ -440,7 +700,8 @@ class StateStore:
         repeated 404s and too many failures disable the board.
         """
         rows = self._rows(
-            "SELECT ok_count, fail_count, yield_7d FROM boards "
+            "SELECT ok_count, fail_count, yield_7d, yield_30d, "
+            "requests_30d, avg_duration FROM boards "
             "WHERE site = ? AND board = ?",
             (site, board),
         )
@@ -448,11 +709,27 @@ class StateStore:
         if not rows:
             self.upsert_board(site, board, source="runtime")
             rows = self._rows(
-                "SELECT ok_count, fail_count, yield_7d FROM boards "
+                "SELECT ok_count, fail_count, yield_7d, yield_30d, "
+            "requests_30d, avg_duration FROM boards "
                 "WHERE site = ? AND board = ?",
                 (site, board),
             )
-        old = rows[0] if rows else {"ok_count": 0, "fail_count": 0, "yield_7d": 0}
+        old = rows[0] if rows else {
+            "ok_count": 0, "fail_count": 0, "yield_7d": 0,
+            "yield_30d": 0, "requests_30d": 0, "avg_duration": 0,
+        }
+        cutoff = _iso(now - timedelta(days=30))
+        kept_recent = self._rows(
+            "SELECT COUNT(*) AS n FROM jobs WHERE site = ? AND board = ? "
+            "AND first_seen >= ?",
+            (site, board, cutoff),
+        )
+        kept_30d = int(kept_recent[0]["n"]) if kept_recent else 0
+        requests_30d = int(old["requests_30d"] or 0) + 1
+        avg_duration = (
+            duration if not old["avg_duration"] else
+            float(old["avg_duration"]) * 0.7 + duration * 0.3
+        )
         if ok:
             old_ok = int(old["ok_count"] or 0)
             # First success uses the raw count; later runs use an EMA so one
@@ -465,35 +742,417 @@ class StateStore:
                 UPDATE boards SET
                     last_ok = ?, last_seen = ?, last_error = NULL,
                     ok_count = ?, fail_count = 0, yield_7d = ?,
+                    yield_30d = ?, requests_30d = ?, avg_duration = ?,
+                    status = 'active', last_probe_at = ?, probes = probes + 1,
                     next_fetch_at = NULL, enabled = 1
                 WHERE site = ? AND board = ?
                 """,
-                (_iso(now), _iso(now), old_ok + 1, updated_yield, site, board),
+                (
+                    _iso(now), _iso(now), old_ok + 1, updated_yield,
+                    kept_30d, requests_30d, avg_duration, _iso(now),
+                    site, board,
+                ),
             )
             return
 
         failures = int(old["fail_count"] or 0) + 1
-        not_found = "404" in (error or "")
-        disabled = not_found or failures >= DISABLE_AFTER_FAILURES
+        error_text = error or ""
+        lowered = error_text.lower()
+        not_found = "404" in error_text
+        dead_board = (
+            not_found
+            or "422" in error_text
+            or "410" in error_text
+            or "wrong data centre" in lowered
+            or "retired tenant" in lowered
+            or "board not found" in lowered
+        )
+        disabled = dead_board or failures >= DISABLE_AFTER_FAILURES
         step = min(failures, len(BACKOFF_HOURS)) - 1
         delay = timedelta(hours=BACKOFF_HOURS[step])
+        status = "disabled" if disabled else "cooldown"
         self._execute(
             """
             UPDATE boards SET
                 last_seen = ?, last_error = ?, fail_count = ?,
+                yield_30d = ?, requests_30d = ?, avg_duration = ?,
+                status = ?, last_probe_at = ?, probes = probes + 1,
                 next_fetch_at = ?, enabled = ?
             WHERE site = ? AND board = ?
             """,
             (
                 _iso(now),
-                (error or "")[:500],
+                error_text[:500],
                 failures,
+                kept_30d,
+                requests_30d,
+                avg_duration,
+                status,
+                _iso(now),
                 None if disabled else _iso(now + delay),
                 0 if disabled else 1,
                 site,
                 board,
             ),
         )
+
+    # -- company registry + candidate discovery ---------------------------- #
+    def upsert_company(
+        self,
+        name: str,
+        *,
+        source: str = "",
+        discovery_source: str = "",
+        domain: str = "",
+        alias: str = "",
+        confidence: float = 0.5,
+        status: str = "active",
+        now: str | None = None,
+    ) -> str:
+        """Register a company, merging aliases without losing its first source.
+
+        A company disabled or blacklisted by hand stays that way; automatic
+        discoveries only refresh its sightings and confidence.
+        """
+        label = (name or "").strip()
+        extra = (alias or "").strip()
+        key = normalize_company_key(label or extra)
+        if not key:
+            return ""
+        seen_at = now or _iso()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM companies WHERE company_key = ?", (key,)
+            ).fetchone()
+            aliases: list[str] = []
+            if row is not None:
+                try:
+                    stored = json.loads(row["aliases"] or "[]")
+                    if isinstance(stored, list):
+                        aliases = [str(value) for value in stored if value]
+                except (TypeError, ValueError):
+                    aliases = []
+            for value in (label, extra):
+                if value and value not in aliases:
+                    aliases.append(value)
+            if row is None:
+                self._conn.execute(
+                    """
+                    INSERT INTO companies (
+                        company_key, name, aliases, domain, source,
+                        discovery_source, confidence, status,
+                        first_seen, last_seen, notes
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')
+                    """,
+                    (
+                        key, label or extra, json.dumps(aliases, ensure_ascii=False),
+                        (domain or "").strip().lower(), source,
+                        discovery_source or source, confidence, status,
+                        seen_at, seen_at,
+                    ),
+                )
+            else:
+                locked = str(row["status"] or "") in {"disabled", "blacklisted", "manual"}
+                self._conn.execute(
+                    """
+                    UPDATE companies SET
+                        name = CASE WHEN name = '' THEN ? ELSE name END,
+                        aliases = ?,
+                        domain = CASE WHEN domain = '' THEN ? ELSE domain END,
+                        source = CASE WHEN source = '' THEN ? ELSE source END,
+                        discovery_source = CASE WHEN discovery_source = ''
+                                               THEN ? ELSE discovery_source END,
+                        confidence = MAX(confidence, ?),
+                        status = CASE WHEN ? = 1 THEN companies.status ELSE ? END,
+                        last_seen = ?
+                    WHERE company_key = ?
+                    """,
+                    (
+                        label or extra,
+                        json.dumps(aliases, ensure_ascii=False),
+                        (domain or "").strip().lower(),
+                        source,
+                        discovery_source or source,
+                        confidence,
+                        1 if locked else 0,
+                        status,
+                        seen_at,
+                        key,
+                    ),
+                )
+            self._conn.commit()
+        return key
+
+    def set_company_status(self, name: str, status: str) -> None:
+        """Explicit status change (manual overrides win over auto-discovery)."""
+        key = normalize_company_key(name)
+        if key:
+            self._execute(
+                "UPDATE companies SET status = ?, last_seen = ? WHERE company_key = ?",
+                (status, _iso(), key),
+            )
+
+    def upsert_board_candidate(
+        self,
+        site: str,
+        board: str,
+        *,
+        company: str = "",
+        source: str = "",
+        confidence: float = 0.5,
+        status: str = "pending",
+        now: str | None = None,
+    ) -> str:
+        """Queue a board for a polite probe before it becomes a live board."""
+        site = (site or "").strip().lower()
+        board = (board or "").strip()
+        if not site or not board:
+            return ""
+        key = normalize_company_key(company)
+        seen_at = now or _iso()
+        with self._lock:
+            live = self._conn.execute(
+                "SELECT enabled, status FROM boards WHERE site = ? AND board = ?",
+                (site, board),
+            ).fetchone()
+            if live is not None and int(live["enabled"] or 0):
+                status = "active"
+            elif live is not None and str(live["status"] or "") == "disabled":
+                status = "dead"
+            row = self._conn.execute(
+                "SELECT * FROM board_candidates WHERE site = ? AND board = ?",
+                (site, board),
+            ).fetchone()
+            if row is None:
+                self._conn.execute(
+                    """
+                    INSERT INTO board_candidates (
+                        site, board, company_key, name, source, confidence,
+                        status, first_seen, last_seen
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (site, board, key, (company or "").strip(), source,
+                     confidence, status, seen_at, seen_at),
+                )
+            else:
+                # Once probed, only an explicit probe result moves the status.
+                probed = str(row["status"] or "") in {"active", "dead", "rejected"}
+                self._conn.execute(
+                    """
+                    UPDATE board_candidates SET
+                        company_key = CASE WHEN company_key = '' THEN ? ELSE company_key END,
+                        name = CASE WHEN name = '' THEN ? ELSE name END,
+                        confidence = MAX(confidence, ?),
+                        last_seen = ?,
+                        status = CASE WHEN ? = 1 THEN status ELSE ? END
+                    WHERE site = ? AND board = ?
+                    """,
+                    (key, (company or "").strip(), confidence, seen_at,
+                     1 if probed else 0, status, site, board),
+                )
+            self._conn.commit()
+        self._refresh_company_board_counts()
+        return key
+
+    def pending_candidates(
+        self, site: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        sql = (
+            "SELECT site, board, company_key, name, source, confidence, status "
+            "FROM board_candidates WHERE status = 'pending'"
+        )
+        params: tuple[Any, ...] = ()
+        if site:
+            sql += " AND site = ?"
+            params = (site,)
+        sql += " ORDER BY confidence DESC, last_seen DESC LIMIT ?"
+        rows = self._rows(sql, (*params, max(1, int(limit))))
+        return [dict(row) for row in rows]
+
+    def candidate_keys(self) -> set[tuple[str, str]]:
+        rows = self._rows("SELECT site, board FROM board_candidates")
+        return {
+            (str(row["site"]).lower(), str(row["board"]).lower())
+            for row in rows
+        }
+
+    def record_candidate_probe(
+        self,
+        site: str,
+        board: str,
+        ok: bool,
+        *,
+        error: str = "",
+        jobs: int = 0,
+    ) -> None:
+        """Promote a candidate only after its probe returned live data."""
+        status = "active" if ok else "dead"
+        self._execute(
+            """
+            UPDATE board_candidates SET
+                status = ?, last_probe_at = ?, probe_error = ?,
+                probes = probes + 1, last_seen = ?
+            WHERE site = ? AND board = ?
+            """,
+            (status, _iso(), (error or "")[:500], _iso(), site, board),
+        )
+        if ok:
+            self.upsert_board(site, board, source="candidate", reenable=True)
+        self._refresh_company_board_counts()
+
+    def _refresh_company_board_counts(self) -> None:
+        rows = self._rows(
+            "SELECT company_key, COUNT(*) AS n FROM board_candidates "
+            "WHERE status = 'active' AND company_key <> '' GROUP BY company_key"
+        )
+        counts = {str(row["company_key"]): int(row["n"] or 0) for row in rows}
+        with self._lock:
+            for key, count in counts.items():
+                self._conn.execute(
+                    "UPDATE companies SET board_count = ? WHERE company_key = ?",
+                    (count, key),
+                )
+            self._conn.commit()
+
+    def update_company_observations(
+        self, observations: Iterable[dict[str, Any]], seen_at: str | None = None
+    ) -> None:
+        """Refresh company counts from this run's rows and stored open jobs.
+
+        ``observations`` are aggregates of ``{company, site, board, seen, kept}``.
+        ``opening_count`` is the number of currently open postings in the state
+        store; ``kept_count`` is what survived this run's filters.
+        """
+        seen_at = seen_at or _iso()
+        buckets = [dict(item) for item in (observations or []) if item]
+        for item in buckets:
+            company = str(item.get("company") or "").strip()
+            if company:
+                self.upsert_company(
+                    company,
+                    source=str(item.get("source") or "job"),
+                    discovery_source=str(item.get("source") or "job"),
+                    confidence=0.55,
+                    now=seen_at,
+                )
+
+        kept: dict[str, int] = {}
+        for item in buckets:
+            key = normalize_company_key(str(item.get("company") or ""))
+            if key:
+                kept[key] = kept.get(key, 0) + int(item.get("kept") or 0)
+        openings: dict[str, int] = {}
+        for row in self._rows(
+            "SELECT company FROM jobs WHERE closed_at IS NULL"
+        ):
+            key = normalize_company_key(str(row["company"] or ""))
+            if key:
+                openings[key] = openings.get(key, 0) + 1
+        self._refresh_company_board_counts()
+        with self._lock:
+            for key in sorted(set(kept) | set(openings)):
+                self._conn.execute(
+                    """
+                    UPDATE companies SET
+                        opening_count = ?, kept_count = ?, last_seen = ?
+                    WHERE company_key = ?
+                    """,
+                    (openings.get(key, 0), kept.get(key, 0), seen_at, key),
+                )
+            self._conn.commit()
+
+    def companies(self, limit: int = 100) -> list[dict[str, Any]]:
+        rows = self._rows(
+            "SELECT * FROM companies ORDER BY kept_count DESC, last_seen DESC LIMIT ?",
+            (max(1, int(limit)),),
+        )
+        return [dict(row) for row in rows]
+
+    def cached_urls(self, limit: int = 500) -> list[str]:
+        """Recent raw-cache URLs, used to discover boards from stored payloads."""
+        rows = self._rows(
+            "SELECT url FROM http_cache WHERE url <> '' "
+            "ORDER BY fetched_at DESC LIMIT ?",
+            (max(1, int(limit)),),
+        )
+        return [str(row["url"]) for row in rows]
+
+    def stored_job_rows(self, limit: int = 2000) -> list[dict[str, Any]]:
+        """Stored job sources for off-line discovery (no extra requests)."""
+        rows = self._rows(
+            "SELECT site, board, company, apply_url, job_url FROM jobs "
+            "ORDER BY last_seen DESC LIMIT ?",
+            (max(1, int(limit)),),
+        )
+        return [dict(row) for row in rows]
+
+    # -- telemetry --------------------------------------------------------- #
+    def record_source_stats(
+        self,
+        run_id: int,
+        site: str,
+        board: str = "",
+        *,
+        query: str = "",
+        company_key: str = "",
+        scraped: int = 0,
+        kept: int = 0,
+        unique_companies: int = 0,
+        apply_links: int = 0,
+        detail_failures: int = 0,
+        requests: int = 0,
+        duration: float = 0.0,
+        error: str = "",
+    ) -> None:
+        """Accumulate per run / site / board / query yield and cost."""
+        if not run_id:
+            return
+        self._execute(
+            """
+            INSERT INTO source_stats (
+                run_id, site, board, query, company_key, scraped, kept,
+                unique_companies, apply_links, detail_failures, requests,
+                duration_seconds, error
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id, site, board, query, company_key) DO UPDATE SET
+                scraped = source_stats.scraped + excluded.scraped,
+                kept = source_stats.kept + excluded.kept,
+                unique_companies = MAX(source_stats.unique_companies, excluded.unique_companies),
+                apply_links = source_stats.apply_links + excluded.apply_links,
+                detail_failures = source_stats.detail_failures + excluded.detail_failures,
+                requests = source_stats.requests + excluded.requests,
+                duration_seconds = source_stats.duration_seconds + excluded.duration_seconds,
+                error = CASE WHEN excluded.error <> '' THEN excluded.error
+                             ELSE source_stats.error END
+            """,
+            (
+                int(run_id),
+                (site or "").strip().lower(),
+                (board or "").strip(),
+                (query or "").strip(),
+                (company_key or "").strip(),
+                max(0, int(scraped)),
+                max(0, int(kept)),
+                max(0, int(unique_companies)),
+                max(0, int(apply_links)),
+                max(0, int(detail_failures)),
+                max(0, int(requests)),
+                max(0.0, float(duration)),
+                (error or "")[:500],
+            ),
+        )
+
+    def source_stats_for_run(self, run_id: int) -> list[dict[str, Any]]:
+        if not run_id:
+            return []
+        rows = self._rows(
+            "SELECT run_id, site, board, query, company_key, scraped, kept, "
+            "unique_companies, apply_links, detail_failures, requests, "
+            "duration_seconds, error FROM source_stats "
+            "WHERE run_id = ? ORDER BY site, board, query, company_key",
+            (int(run_id),),
+        )
+        return [dict(row) for row in rows]
 
     # -- runs + job state ------------------------------------------------- #
     def begin_run(self, started_at: str, notes: str = "") -> int:
