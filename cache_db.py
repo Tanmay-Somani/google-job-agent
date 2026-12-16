@@ -344,6 +344,30 @@ class StateStore:
 
                 CREATE INDEX IF NOT EXISTS idx_company_contacts_company
                     ON company_contacts (company_key, status);
+
+                -- Advisory evidence mined from job descriptions. Kept apart
+                -- from manual contacts so imported/manual rows always win.
+                CREATE TABLE IF NOT EXISTS contact_evidence (
+                    evidence_key  TEXT PRIMARY KEY,
+                    company_key   TEXT NOT NULL DEFAULT '',
+                    company_name  TEXT NOT NULL DEFAULT '',
+                    contact_name  TEXT NOT NULL DEFAULT '',
+                    contact_title TEXT NOT NULL DEFAULT '',
+                    persona       TEXT NOT NULL DEFAULT '',
+                    email         TEXT NOT NULL DEFAULT '',
+                    linkedin_url  TEXT NOT NULL DEFAULT '',
+                    evidence_text TEXT NOT NULL DEFAULT '',
+                    source_url    TEXT NOT NULL DEFAULT '',
+                    source        TEXT NOT NULL DEFAULT 'job_description',
+                    location      TEXT NOT NULL DEFAULT '',
+                    confidence    REAL NOT NULL DEFAULT 0,
+                    seen_count    INTEGER NOT NULL DEFAULT 1,
+                    first_seen    TEXT NOT NULL,
+                    last_seen     TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_contact_evidence_company
+                    ON contact_evidence (company_key, persona, confidence);
                 """
             )
             # Existing databases predate the health/growth columns.  Add them
@@ -1211,6 +1235,122 @@ class StateStore:
         sql += " ORDER BY company_name COLLATE NOCASE, persona, confidence DESC, retrieved_at DESC LIMIT ?"
         params.append(max(1, int(limit)))
         return [dict(row) for row in self._rows(sql, tuple(params))]
+
+    def upsert_contact_evidence(
+        self,
+        record: dict[str, Any],
+        *,
+        now: str | None = None,
+    ) -> str:
+        """Store one advisory contact clue without overwriting manual rows."""
+        company = str(record.get("company") or "").strip()
+        key = normalize_company_key(company) or str(record.get("company_key") or "").strip()
+        if not key:
+            return ""
+        name = str(record.get("contact_name") or "").strip()
+        title = str(record.get("contact_title") or "").strip()
+        email = str(record.get("email") or "").strip().lower()
+        profile = str(record.get("linkedin_url") or "").strip()
+        identity = hashlib.sha1(
+            "||".join((
+                key, name.lower(), title.lower(), email, profile.lower()
+            )).encode("utf-8")
+        ).hexdigest()
+        seen_at = now or str(record.get("retrieved_at") or _iso())
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT first_seen FROM contact_evidence WHERE evidence_key = ?",
+                (identity,),
+            ).fetchone()
+            if row is None:
+                self._conn.execute(
+                    """
+                    INSERT INTO contact_evidence (
+                        evidence_key, company_key, company_name, contact_name,
+                        contact_title, persona, email, linkedin_url, evidence_text,
+                        source_url, source, location, confidence, seen_count,
+                        first_seen, last_seen
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                    """,
+                    (
+                        identity, key, company, name, title,
+                        str(record.get("persona") or "").strip(), email, profile,
+                        str(record.get("evidence_text") or "").strip()[:800],
+                        str(record.get("source_url") or "").strip(),
+                        str(record.get("source") or "job_description").strip(),
+                        str(record.get("location") or "").strip(),
+                        float(record.get("confidence") or 0),
+                        seen_at, seen_at,
+                    ),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE contact_evidence SET
+                        confidence = MAX(confidence, ?),
+                        seen_count = seen_count + 1,
+                        last_seen = ?,
+                        evidence_text = CASE WHEN ? <> '' THEN ? ELSE evidence_text END,
+                        source_url = CASE WHEN source_url = '' THEN ? ELSE source_url END
+                    WHERE evidence_key = ?
+                    """,
+                    (
+                        float(record.get("confidence") or 0), seen_at,
+                        str(record.get("evidence_text") or "").strip()[:800],
+                        str(record.get("evidence_text") or "").strip()[:800],
+                        str(record.get("source_url") or "").strip(),
+                        identity,
+                    ),
+                )
+            self._conn.commit()
+        return identity
+
+    def contact_evidence(
+        self,
+        company: str | None = None,
+        *,
+        limit: int = 1000,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM contact_evidence"
+        params: list[Any] = []
+        if company:
+            sql += " WHERE company_key = ?"
+            params.append(normalize_company_key(company))
+        sql += " ORDER BY company_name COLLATE NOCASE, confidence DESC, last_seen DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        return [dict(row) for row in self._rows(sql, tuple(params))]
+
+    def job_evidence_rows(self, limit: int = 2000) -> list[dict[str, Any]]:
+        """Stored job rows with their full description JSON, newest first."""
+        rows = self._rows(
+            """
+            SELECT fingerprint, site, board, company, title, location_raw,
+                   country, city, job_url, apply_url, row_json, last_seen
+            FROM jobs
+            WHERE TRIM(company) <> ''
+            ORDER BY last_seen DESC
+            LIMIT ?
+            """,
+            (max(1, int(limit)),),
+        )
+        return [dict(row) for row in rows]
+
+    def parsed_payload_rows(self, limit: int = 500) -> list[dict[str, Any]]:
+        """Parsed ATS board payloads that can contain description text."""
+        rows = self._rows(
+            """
+            SELECT pb.site, pb.board, pb.jobs_json, pb.parsed_at,
+                   COALESCE(MAX(j.company), '') AS company
+            FROM parsed_boards pb
+            LEFT JOIN jobs j
+              ON j.site = pb.site AND j.board = pb.board
+            GROUP BY pb.site, pb.board
+            ORDER BY pb.parsed_at DESC
+            LIMIT ?
+            """,
+            (max(1, int(limit)),),
+        )
+        return [dict(row) for row in rows]
 
     def companies_needing_contacts(self, limit: int = 100) -> list[dict[str, Any]]:
         """Companies with openings/kept roles, ranked for contact research."""

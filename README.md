@@ -151,8 +151,8 @@ out/results/       the results
   top10_today.csv                       the 10 highest-scoring apply-ready jobs, refreshed each run
   board_health.csv                      only with --check-boards: SITE / BOARD / STATUS / ERROR
   source_yield.csv                      per run / site / board / query yield and cost
-  company_contacts_template.csv         only with --contacts-template
-  company_contacts.csv                  imported/exported company contacts (manual Option A)
+  company_contacts_template.csv         only with --contacts-template; evidence-aware columns
+  company_contacts.csv                  imported/exported contacts; manual rows win over evidence
   validation_report.txt  pass / warn / fail checks on the rows that were written
 ```
 
@@ -387,6 +387,8 @@ API key is required.
 | `DISCOVERY_PROBE_LIMIT` | `20` | Max new board candidates probed per run. |
 | `HARVEST_CACHE_URLS` | `500` | Max cached URLs mined for board candidates per run. |
 | `HARVEST_STORE_ROWS` | `2000` | Max stored job rows mined for companies/boards per run. |
+| `HARVEST_CONTACT_ROWS` | `2000` | Max stored job descriptions mined for contact evidence by `--harvest-contact-evidence`. |
+| `HARVEST_CONTACT_PAYLOADS` | `500` | Max cached ATS payloads mined for contact evidence by `--harvest-contact-evidence`. |
 | `EXPLORATION_RATIO` | `0.2` | Share of the per-site board budget reserved for new candidates. |
 | `RECOVERY_RATIO` | `0.1` | Share reserved for boards in cooldown. Unused slots roll back to proven boards. |
 | `DATA_DIR` | `data` | Folder for the script's state files. |
@@ -439,7 +441,8 @@ python main.py --no-state-db      # no seen-jobs delta (no NEW flag / new_jobs C
 python main.py --no-auto-discover # do not harvest or probe new board candidates
 python main.py --discover-probes 5 # cap candidate probes for this run
 python main.py --keep-reposts     # keep roles a company relists under a new id
-python main.py --contacts-template          # write 3 contact-research slots per company
+python main.py --harvest-contact-evidence   # mine contact clues from stored jobs, then exit
+python main.py --contacts-template          # write 3 evidence-aware research slots per company
 python main.py --import-contacts out/results/company_contacts_template.csv
 python main.py --export-contacts            # export selected contacts from state.db
 python main.py --no-india-only    # keep non-India remote rows
@@ -449,6 +452,21 @@ python main.py --sites internshala,hirist,cutshort   # India-only sources
 python main.py --titles "AI Engineer,ML Engineer" --locations "India,Pune"
 python main.py --out out --delay 2
 ```
+
+### Contact research (offline)
+
+`--harvest-contact-evidence` reads only data already in `state.db` (stored job
+descriptions and cached ATS payloads). It records labelled names, reporting
+lines, public LinkedIn URLs and emails in `contact_evidence`; it never logs into
+LinkedIn, scrapes profiles, or guesses addresses. Evidence is advisory and
+capped by `HARVEST_CONTACT_ROWS` / `HARVEST_CONTACT_PAYLOADS`.
+
+`--contacts-template` writes recruiter / hiring manager / one-level-senior
+rows per company, pre-filled with the best evidence plus `EVIDENCE_TEXT` and
+`SOURCE_URL` for review. Import the filled CSV with `--import-contacts` and
+export up to three persona-diverse contacts with `--export-contacts`. Rows in
+`company_contacts` (manual CSV/DB) are authoritative: evidence cannot overwrite
+them, and exports drop evidence duplicates of a stored contact.
 
 ### Raw response cache
 

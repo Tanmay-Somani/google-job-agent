@@ -76,6 +76,7 @@ from cache_db import (
     job_fingerprint,
     normalize_company_key,
 )
+from contacts import extract_contact_evidence, extract_from_payload, infer_next_role
 from scoring import DEFAULT_WEIGHTS, score_job
 
 VERSION = "1.4.0"
@@ -1039,6 +1040,9 @@ class Config:
     discovery_probe_limit: int = 20
     harvest_cache_urls: int = 500
     harvest_store_rows: int = 2000
+    # Contact evidence is mined offline from job descriptions we already have.
+    harvest_contact_rows: int = 2000
+    harvest_contact_payloads: int = 500
     exploration_ratio: float = 0.2
     recovery_ratio: float = 0.1
     boards_file: Path = Path("data/boards.csv")
@@ -1187,6 +1191,12 @@ class Config:
         ))
         cfg.harvest_store_rows = max(0, int(
             env_get("HARVEST_STORE_ROWS", str(cfg.harvest_store_rows), env_values)
+        ))
+        cfg.harvest_contact_rows = max(0, int(
+            env_get("HARVEST_CONTACT_ROWS", str(cfg.harvest_contact_rows), env_values)
+        ))
+        cfg.harvest_contact_payloads = max(0, int(
+            env_get("HARVEST_CONTACT_PAYLOADS", str(cfg.harvest_contact_payloads), env_values)
         ))
         cfg.exploration_ratio = min(0.5, max(0.0, float(
             env_get("EXPLORATION_RATIO", str(cfg.exploration_ratio), env_values)
@@ -4207,6 +4217,8 @@ CONTACT_TEMPLATE_COLUMNS = [
     "EMAIL",
     "LOCATION",
     "SOURCE",
+    "EVIDENCE_TEXT",
+    "SOURCE_URL",
     "NOTES",
 ]
 
@@ -4225,6 +4237,8 @@ CONTACT_EXPORT_COLUMNS = [
     "VERIFIED",
     "STATUS",
     "RETRIEVED_AT",
+    "EVIDENCE_TEXT",
+    "SOURCE_URL",
     "NOTES",
 ]
 
@@ -4245,6 +4259,52 @@ CONTACT_PERSONAS = [
         "{company} senior data scientist OR senior AI engineer OR senior ML engineer India LinkedIn",
     ),
 ]
+
+
+def harvest_contact_evidence(store: StateStore, cfg: Config) -> dict[str, int]:
+    """Mine contact clues from job descriptions we already stored offline."""
+    stats = {"records": 0, "emails": 0, "linkedin": 0, "names": 0}
+
+    def store_records(records: Iterable[dict[str, Any]]) -> None:
+        for record in records:
+            store.upsert_contact_evidence(record)
+            stats["records"] += 1
+            stats["names"] += int(bool(record.get("contact_name")))
+            stats["emails"] += int(bool(record.get("email")))
+            stats["linkedin"] += int(bool(record.get("linkedin_url")))
+
+    for row in store.job_evidence_rows(cfg.harvest_contact_rows):
+        try:
+            stored = json.loads(row.get("row_json") or "{}")
+        except (TypeError, ValueError):
+            stored = {}
+        description = ""
+        if isinstance(stored, dict):
+            description = str(stored.get("DESCRIPTION") or "")
+        source_url = str(row.get("job_url") or row.get("apply_url") or "")
+        location = " ".join(filter(None, (
+            str(row.get("city") or ""),
+            str(row.get("country") or ""),
+            str(row.get("location_raw") or ""),
+        )))
+        store_records(extract_contact_evidence(
+            description,
+            company=str(row.get("company") or ""),
+            source_url=source_url,
+            source="job_description",
+            location=location,
+            retrieved_at=str(row.get("last_seen") or ""),
+        ))
+
+    for row in store.parsed_payload_rows(cfg.harvest_contact_payloads):
+        store_records(extract_from_payload(
+            row.get("jobs_json") or "",
+            company=str(row.get("company") or ""),
+            source_url=f"parsed:{row.get('site') or ''}/{row.get('board') or ''}",
+            source="parsed_payload",
+            retrieved_at=str(row.get("parsed_at") or ""),
+        ))
+    return stats
 
 
 def contact_target_companies(
@@ -4296,25 +4356,61 @@ def contact_target_companies(
 
 def build_contact_template_rows(
     companies: Iterable[dict[str, Any]],
+    evidence: Iterable[dict[str, Any]] = (),
+    *,
+    role_hint: str = "",
 ) -> list[dict[str, str]]:
+    """Build 3 persona rows per company, pre-filled with stored evidence."""
+    best: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in evidence:
+        key = str(item.get("company_key") or "")
+        persona = str(item.get("persona") or "").lower()
+        if not key or not persona:
+            continue
+        slot = (key, persona)
+        current = best.get(slot)
+        if current is None or float(item.get("confidence") or 0) > float(current.get("confidence") or 0):
+            best[slot] = dict(item)
+
+    next_role = infer_next_role(role_hint) if role_hint else "Senior / Lead in the same technical function"
     rows: list[dict[str, str]] = []
     for company in companies:
         name = str(company.get("name") or company.get("company_key") or "").strip()
         key = str(company.get("company_key") or normalize_company_key(name))
         for persona, target_title, query in CONTACT_PERSONAS:
+            found = best.get((key, persona), {})
+            contact_name = str(found.get("contact_name") or "").strip()
+            contact_title = str(found.get("contact_title") or "").strip()
+            profile = str(found.get("linkedin_url") or "").strip()
+            email = str(found.get("email") or "").strip()
+            evidence_text = str(found.get("evidence_text") or "").strip()
+            source_url = str(found.get("source_url") or "").strip()
+            suggested = query.format(company=name)
+            if contact_name:
+                suggested = f'"{contact_name}" {name} LinkedIn'
+            elif email:
+                suggested = f'"{email}" {name}'
+
+            if persona == "senior_peer":
+                target_title = contact_title or next_role
+            elif persona == "hiring_manager" and contact_title:
+                target_title = contact_title
+
             rows.append({
                 "COMPANY": name,
                 "COMPANY_KEY": key,
                 "PERSONA": persona,
                 "TARGET_TITLE": target_title,
-                "SUGGESTED_QUERY": query.format(company=name),
-                "CONTACT_NAME": "",
-                "CONTACT_TITLE": "",
-                "PROFILE_URL": "",
-                "EMAIL": "",
-                "LOCATION": "",
-                "SOURCE": "manual",
-                "NOTES": "",
+                "SUGGESTED_QUERY": suggested,
+                "CONTACT_NAME": contact_name,
+                "CONTACT_TITLE": contact_title,
+                "PROFILE_URL": profile,
+                "EMAIL": email,
+                "LOCATION": str(found.get("location") or "").strip(),
+                "SOURCE": "evidence" if found else "manual",
+                "EVIDENCE_TEXT": evidence_text,
+                "SOURCE_URL": source_url,
+                "NOTES": "Evidence is advisory - verify before use." if found else "",
             })
     return rows
 
@@ -4360,8 +4456,14 @@ def import_contact_rows(
         persona = str(row.get("PERSONA") or row.get("persona") or "").strip().lower()
         notes = str(row.get("NOTES") or row.get("notes") or "").strip()
         target = str(row.get("TARGET_TITLE") or row.get("target_title") or "").strip()
-        if target and not notes:
-            notes = f"target: {target}"
+        evidence = str(row.get("EVIDENCE_TEXT") or row.get("evidence_text") or "").strip()
+        source_url = str(row.get("SOURCE_URL") or row.get("source_url") or "").strip()
+        if target and target not in notes:
+            notes = f"{notes} | target: {target}".strip(" |")
+        if evidence and evidence not in notes:
+            notes = f"{notes} | evidence: {evidence}".strip(" |")
+        if source_url and source_url not in notes:
+            notes = f"{notes} | source: {source_url}".strip(" |")
         key = store.upsert_company_contact(
             company=company,
             contact_name=name,
@@ -4397,48 +4499,108 @@ def write_company_contacts_csv(path: Path, rows: Iterable[dict[str, Any]]) -> Pa
             out["PROFILE_URL"] = row.get("profile_url") or ""
             out["SENIORITY_RELATION"] = row.get("seniority_relation") or ""
             out["RETRIEVED_AT"] = row.get("retrieved_at") or ""
+            out["EVIDENCE_TEXT"] = row.get("evidence_text") or ""
+            out["SOURCE_URL"] = row.get("source_url") or ""
             writer.writerow({key: out.get(key, "") for key in CONTACT_EXPORT_COLUMNS})
     return path
+
+
+def merged_contact_rows(store: StateStore) -> list[dict[str, Any]]:
+    """Combine authoritative manual contacts with advisory evidence."""
+    rows: list[dict[str, Any]] = []
+    for row in store.company_contacts(limit=10000):
+        item = dict(row)
+        item["kind"] = "contact"
+        rows.append(item)
+    for row in store.contact_evidence(limit=10000):
+        rows.append({
+            "company_key": row.get("company_key", ""),
+            "company_name": row.get("company_name", ""),
+            "contact_name": row.get("contact_name", ""),
+            "contact_title": row.get("contact_title", ""),
+            "persona": row.get("persona", ""),
+            "seniority_relation": "",
+            "profile_url": row.get("linkedin_url", ""),
+            "email": row.get("email", ""),
+            "location": row.get("location", ""),
+            "source": row.get("source", "job_description"),
+            "confidence": row.get("confidence", 0),
+            "verified": 0,
+            "status": "active",
+            "retrieved_at": row.get("last_seen", ""),
+            "evidence_text": row.get("evidence_text", ""),
+            "source_url": row.get("source_url", ""),
+            "notes": "Evidence is advisory - verify before use.",
+            "kind": "evidence",
+        })
+    return rows
 
 
 def select_top_contacts(
     rows: Iterable[dict[str, Any]], *, per_company: int = 3
 ) -> list[dict[str, Any]]:
     """Pick up to N contacts per company, preferring persona diversity."""
+    persona_order = {"recruiter": 0, "hiring_manager": 1, "senior_peer": 2}
+
+    def rank(item: dict[str, Any]) -> tuple[int, int, float, str]:
+        # Rows from company_contacts are authoritative, even when they came
+        # from a confirmed/pre-filled evidence template. Raw evidence rows are
+        # only a fallback and can never displace a stored contact.
+        kind = str(item.get("kind") or "").lower()
+        source = str(item.get("source") or "").lower()
+        source_priority = 0 if kind == "contact" or source == "manual" else 1
+        return (
+            source_priority,
+            persona_order.get(str(item.get("persona") or "").lower(), 9),
+            -float(item.get("confidence") or 0),
+            str(item.get("retrieved_at") or ""),
+        )
+
+    def identity(item: dict[str, Any]) -> tuple[str, str, str, str, str]:
+        key = str(item.get("company_key") or normalize_company_key(
+            str(item.get("company_name") or "")
+        )).lower()
+        name = str(item.get("contact_name") or "").strip().lower()
+        title = str(item.get("contact_title") or "").strip().lower()
+        if name or title:
+            # A confirmed manual row and its evidence source are the same
+            # person even if only one carries a profile URL or email.
+            return (key, name, title, "", "")
+        return (
+            key, "", "",
+            str(item.get("profile_url") or "").strip().lower(),
+            str(item.get("email") or "").strip().lower(),
+        )
+
     grouped: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
-        key = str(row.get("company_key") or normalize_company_key(str(row.get("company_name") or "")))
+    seen_identities: dict[str, set[tuple[str, str, str, str, str]]] = {}
+    for row in sorted(rows, key=rank):
+        key = identity(row)[0]
         if not key:
             continue
-        grouped.setdefault(key, []).append(dict(row))
+        bucket = grouped.setdefault(key, [])
+        if identity(row) in seen_identities.setdefault(key, set()):
+            continue
+        seen_identities[key].add(identity(row))
+        bucket.append(dict(row))
 
     selected: list[dict[str, Any]] = []
-    persona_order = {"recruiter": 0, "hiring_manager": 1, "senior_peer": 2}
     for key in sorted(grouped):
         items = grouped[key]
-        items.sort(
-            key=lambda item: (
-                persona_order.get(str(item.get("persona") or "").lower(), 9),
-                -float(item.get("confidence") or 0),
-                str(item.get("retrieved_at") or ""),
-            ),
-            reverse=False,
-        )
-        picked: list[dict[str, Any]] = []
-        used_personas: set[str] = set()
-        # First pass: one per persona.
+        best_by_persona: dict[str, dict[str, Any]] = {}
         for item in items:
             persona = str(item.get("persona") or "").lower() or "_"
-            if persona in used_personas:
-                continue
-            picked.append(item)
-            used_personas.add(persona)
-            if len(picked) >= per_company:
-                break
-        # Second pass: fill remaining slots.
+            if persona not in best_by_persona:
+                best_by_persona[persona] = item
+        picked = [
+            best_by_persona[persona]
+            for persona in ("recruiter", "hiring_manager", "senior_peer")
+            if persona in best_by_persona
+        ]
         if len(picked) < per_company:
+            chosen = {id(item) for item in picked}
             for item in items:
-                if item in picked:
+                if id(item) in chosen:
                     continue
                 picked.append(item)
                 if len(picked) >= per_company:
@@ -5646,12 +5808,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Max new board candidates to probe this run (default 20)",
     )
     parser.add_argument(
+        "--harvest-contact-evidence",
+        action="store_true",
+        help=(
+            "Mine contact names, emails and public LinkedIn URLs from stored job "
+            "descriptions offline, then exit"
+        ),
+    )
+    parser.add_argument(
         "--contacts-template",
         nargs="?",
         const="out/results/company_contacts_template.csv",
         help=(
-            "Write a manual contact-research template (3 persona slots per company) "
-            "and exit. Optionally pass an output path."
+            "Write a manual contact-research template (3 persona slots per company, "
+            "pre-filled with any stored evidence) and exit. Optionally pass a path."
         ),
     )
     parser.add_argument(
@@ -5767,6 +5937,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # --- Option A: manual contact workflow (no network) -------------------- #
     contact_cmd = any([
+        getattr(args, "harvest_contact_evidence", False),
         getattr(args, "contacts_template", None),
         getattr(args, "import_contacts", None),
         getattr(args, "export_contacts", None),
@@ -5776,11 +5947,23 @@ def main(argv: list[str] | None = None) -> int:
             console.print("[red]Contact commands require the state DB (remove --no-state-db).[/red]")
             return 2
         max_companies = max(1, int(getattr(args, "max_contact_companies", 100) or 100))
+        if getattr(args, "harvest_contact_evidence", False):
+            stats = harvest_contact_evidence(client.store, cfg)
+            console.print(
+                f"    Contact evidence: {stats['records']} clue(s) from stored jobs "
+                f"({stats['names']} names, {stats['emails']} emails, "
+                f"{stats['linkedin']} LinkedIn URLs)"
+            )
         if getattr(args, "contacts_template", None):
             companies = contact_target_companies(
                 client.store, limit=max_companies, min_openings=0
             )
-            rows = build_contact_template_rows(companies)
+            evidence = client.store.contact_evidence(limit=10000)
+            rows = build_contact_template_rows(
+                companies,
+                evidence,
+                role_hint=", ".join(list(matrix_titles)[:3]),
+            )
             out_path = Path(args.contacts_template)
             write_contact_template(out_path, rows)
             console.print(
@@ -5793,7 +5976,7 @@ def main(argv: list[str] | None = None) -> int:
             stats = import_contact_rows(client.store, rows)
             export_path = cfg.out_dir / "company_contacts.csv"
             exported = select_top_contacts(
-                client.store.company_contacts(limit=10000), per_company=3
+                merged_contact_rows(client.store), per_company=3
             )
             write_company_contacts_csv(export_path, exported)
             console.print(
@@ -5804,7 +5987,7 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "export_contacts", None):
             export_path = Path(args.export_contacts)
             exported = select_top_contacts(
-                client.store.company_contacts(limit=10000), per_company=3
+                merged_contact_rows(client.store), per_company=3
             )
             write_company_contacts_csv(export_path, exported)
             console.print(f"    Contacts export: {export_path} ({len(exported)} row(s))")

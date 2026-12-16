@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import contacts  # noqa: E402
 import main  # noqa: E402
 from cache_db import StateStore  # noqa: E402
 
@@ -309,6 +310,170 @@ class ContactWorkflowTests(unittest.TestCase):
         self.assertEqual({row["persona"] for row in selected}, {
             "recruiter", "hiring_manager", "senior_peer"
         })
+
+
+class ContactEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = StateStore(Path(self.tmp.name) / "state.db", hours=24)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_extracts_only_supported_contact_clues(self):
+        text = (
+            "Recruiter: Jane Doe. "
+            "Hiring Manager - John Smith. "
+            "You will report to Priya Patel, Senior Data Scientist. "
+            "Questions? hr@acme.example or https://www.linkedin.com/in/janedoe."
+        )
+        records = contacts.extract_contact_evidence(
+            text,
+            company="Acme",
+            source_url="https://jobs.example/acme",
+            retrieved_at="2026-12-16T00:00:00Z",
+        )
+        by_name = {row["contact_name"]: row for row in records if row["contact_name"]}
+        self.assertEqual(by_name["Jane Doe"]["persona"], "recruiter")
+        self.assertEqual(by_name["John Smith"]["persona"], "hiring_manager")
+        self.assertEqual(by_name["Priya Patel"]["persona"], "senior_peer")
+        public = next(row for row in records if row["email"])
+        self.assertEqual(public["email"], "hr@acme.example")
+        self.assertEqual(public["linkedin_url"], "https://www.linkedin.com/in/janedoe")
+        self.assertTrue(all(row["company_key"] == "acme" for row in records))
+
+    def test_boilerplate_does_not_become_a_contact(self):
+        text = "Our recruiter will contact you. We are an equal opportunity employer."
+        self.assertEqual(
+            contacts.extract_contact_evidence(text, company="Acme"), []
+        )
+
+    def test_infer_next_role_from_target_title(self):
+        self.assertEqual(
+            contacts.infer_next_role("Data Scientist"),
+            "Senior Data Scientist / Lead Data Scientist",
+        )
+        self.assertEqual(
+            contacts.infer_next_role("Unknown Role"),
+            "Senior / Lead in the same technical function",
+        )
+
+    def test_extract_from_stored_payload(self):
+        payload = json.dumps({
+            "jobs": [{"description": "Talent Acquisition Partner: Ana Ray will call."}]
+        })
+        records = contacts.extract_from_payload(payload, company="Acme")
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["contact_name"], "Ana Ray")
+        self.assertEqual(records[0]["persona"], "recruiter")
+        self.assertEqual(records[0]["source"], "raw_payload")
+
+    def test_evidence_upsert_does_not_touch_manual_contacts(self):
+        clue = {
+            "company": "Acme",
+            "contact_name": "Jane Doe",
+            "contact_title": "Recruiter",
+            "persona": "recruiter",
+            "confidence": 0.6,
+            "evidence_text": "first clue",
+            "retrieved_at": "2026-12-15T00:00:00Z",
+        }
+        key = self.store.upsert_contact_evidence(clue)
+        self.store.upsert_contact_evidence({
+            **clue,
+            "confidence": 0.8,
+            "evidence_text": "second clue",
+            "retrieved_at": "2026-12-16T00:00:00Z",
+        })
+        evidence = self.store.contact_evidence("Acme")
+        self.assertEqual(len(evidence), 1)
+        self.assertEqual(evidence[0]["evidence_key"], key)
+        self.assertEqual(evidence[0]["seen_count"], 2)
+        self.assertEqual(evidence[0]["confidence"], 0.8)
+        self.assertEqual(evidence[0]["first_seen"], "2026-12-15T00:00:00Z")
+        self.assertEqual(evidence[0]["last_seen"], "2026-12-16T00:00:00Z")
+
+        self.store.upsert_company_contact(
+            company="Acme",
+            contact_name="Manual Rec",
+            contact_title="Recruiter",
+            persona="recruiter",
+            source="manual",
+            confidence=0.9,
+        )
+        manual = self.store.company_contacts()
+        self.assertEqual(len(manual), 1)
+        self.assertEqual(manual[0]["contact_name"], "Manual Rec")
+
+    def test_template_is_prefilled_and_manual_rows_win_export(self):
+        clue = {
+            "company": "Acme",
+            "company_key": "acme",
+            "contact_name": "Jane Doe",
+            "contact_title": "Recruiter",
+            "persona": "recruiter",
+            "email": "",
+            "linkedin_url": "https://linkedin.com/in/janedoe",
+            "location": "India",
+            "evidence_text": "Recruiter: Jane Doe",
+            "source_url": "https://jobs.example/acme",
+            "source": "job_description",
+            "confidence": 0.8,
+        }
+        rows = main.build_contact_template_rows(
+            [{"company_key": "acme", "name": "Acme"}],
+            [clue],
+            role_hint="Data Scientist",
+        )
+        recruiter = next(row for row in rows if row["PERSONA"] == "recruiter")
+        self.assertEqual(recruiter["CONTACT_NAME"], "Jane Doe")
+        self.assertEqual(recruiter["SOURCE"], "evidence")
+        self.assertIn("Jane Doe", recruiter["SUGGESTED_QUERY"])
+        self.assertEqual(recruiter["EVIDENCE_TEXT"], "Recruiter: Jane Doe")
+        senior = next(row for row in rows if row["PERSONA"] == "senior_peer")
+        self.assertEqual(
+            senior["TARGET_TITLE"],
+            "Senior Data Scientist / Lead Data Scientist",
+        )
+
+        self.store.upsert_contact_evidence(clue)
+        self.store.upsert_company_contact(
+            company="Acme",
+            contact_name="Jane Doe",
+            contact_title="Recruiter",
+            persona="recruiter",
+            source="manual",
+            confidence=0.95,
+        )
+        selected = main.select_top_contacts(main.merged_contact_rows(self.store))
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0]["source"], "manual")
+
+    def test_harvest_reads_stored_job_description_offline(self):
+        self.store._conn.execute(
+            """
+            INSERT INTO jobs (
+                fingerprint, site, board, company, title, location_raw,
+                country, city, first_seen, last_seen, last_changed, row_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "fp-1", "greenhouse", "acme", "Acme", "Data Scientist",
+                "Bengaluru", "India", "Bengaluru",
+                "2026-12-15T00:00:00Z", "2026-12-16T00:00:00Z",
+                "2026-12-16T00:00:00Z",
+                json.dumps({"DESCRIPTION": "Recruiter: Jane Doe applies."}),
+            ),
+        )
+        self.store._conn.commit()
+        stats = main.harvest_contact_evidence(
+            self.store,
+            SimpleNamespace(harvest_contact_rows=10, harvest_contact_payloads=10),
+        )
+        self.assertGreaterEqual(stats["records"], 1)
+        evidence = self.store.contact_evidence("Acme")
+        self.assertTrue(any(row["contact_name"] == "Jane Doe" for row in evidence))
 
 
 if __name__ == "__main__":
