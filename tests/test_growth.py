@@ -476,5 +476,89 @@ class ContactEvidenceTests(unittest.TestCase):
         self.assertTrue(any(row["contact_name"] == "Jane Doe" for row in evidence))
 
 
+class CompanyContactSheetTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = StateStore(Path(self.tmp.name) / "state.db", hours=24)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_sheet_rows_cover_all_result_companies_and_prefer_manual(self):
+        jobs = [
+            main.Job(
+                site="greenhouse", title="Data Scientist", company="Acme",
+                description="Recruiter: Jane Doe applies.", city="Bengaluru",
+                country="India", job_url="https://jobs.example/acme-1",
+                retrieved_at_utc="2026-12-16T00:00:00Z",
+            ),
+            main.Job(
+                site="lever", title="ML Engineer", company="Beta",
+                description="Recruiter: Evelyn Evidence applies.", city="Pune",
+                country="India", job_url="https://jobs.example/beta-1",
+                retrieved_at_utc="2026-12-16T00:00:00Z",
+            ),
+        ]
+        harvest = main.harvest_evidence_from_jobs(
+            self.store, jobs, SimpleNamespace(harvest_contact_rows=10)
+        )
+        self.assertGreaterEqual(harvest["records"], 2)
+        self.store.upsert_company_contact(
+            company="Beta",
+            contact_name="Manual Person",
+            contact_title="Recruiter",
+            persona="recruiter",
+            source="manual",
+            confidence=0.95,
+        )
+
+        rows, stats = main.build_company_contact_sheet_rows(self.store, jobs)
+        by_company = {row["COMPANY"]: row for row in rows}
+        self.assertEqual(set(by_company), {"Acme", "Beta"})
+        self.assertEqual(stats["companies"], 2)
+        self.assertEqual(stats["manual"], 1)
+
+        acme = by_company["Acme"]
+        self.assertEqual(acme["RECRUITER NAME"], "Jane Doe")
+        self.assertEqual(acme["CONTACT STATUS"], "evidence")
+        self.assertEqual(
+            acme["SENIOR PEER TITLE"],
+            "Senior Data Scientist / Lead Data Scientist",
+        )
+
+        beta = by_company["Beta"]
+        self.assertEqual(beta["RECRUITER NAME"], "Manual Person")
+        self.assertEqual(beta["CONTACT STATUS"], "manual")
+        self.assertIn("Search:", beta["EVIDENCE / NOTES"])
+
+    def test_workbook_includes_company_contact_sheet(self):
+        from openpyxl import load_workbook
+
+        jobs = [
+            main.Job(site="greenhouse", title="Data Scientist", company="Acme"),
+            main.Job(site="lever", title="ML Engineer", company="Beta"),
+        ]
+        rows, _ = main.build_company_contact_sheet_rows(None, jobs)
+        path = Path(self.tmp.name) / "jobs.xlsx"
+        written = main.write_workbook(
+            path,
+            {"greenhouse": [jobs[0]], "lever": [jobs[1]]},
+            jobs,
+            [("CHECK", "OK")],
+            [("greenhouse", 1, "greenhouse.csv")],
+            contact_rows=rows,
+        )
+        workbook = load_workbook(written)
+        self.assertIn(main.COMPANY_CONTACT_SHEET, workbook.sheetnames)
+        sheet = workbook[main.COMPANY_CONTACT_SHEET]
+        self.assertEqual(
+            [cell.value for cell in sheet[1]], main.COMPANY_CONTACT_COLUMNS
+        )
+        self.assertEqual(sheet.max_row, 3)
+        self.assertEqual(sheet["A2"].value, "Acme")
+        self.assertEqual(sheet["B3"].value, "beta")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

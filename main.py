@@ -697,7 +697,10 @@ CSV_COLUMNS = [
     "DESCRIPTION",
 ]
 
-URL_COLUMNS = {"JOB URL", "APPLY URL", "GOOGLE FORM", "SOURCE PAGE"}
+URL_COLUMNS = {
+    "JOB URL", "APPLY URL", "GOOGLE FORM", "SOURCE PAGE",
+    "RECRUITER PROFILE", "HIRING MANAGER PROFILE", "SENIOR PEER PROFILE",
+}
 
 
 # --------------------------------------------------------------------------- #
@@ -4260,6 +4263,37 @@ CONTACT_PERSONAS = [
     ),
 ]
 
+CONTACT_PERSONA_TITLES = {
+    persona: title for persona, title, _ in CONTACT_PERSONAS
+}
+PERSONA_COLUMN_PREFIX = {
+    "recruiter": "RECRUITER",
+    "hiring_manager": "HIRING MANAGER",
+    "senior_peer": "SENIOR PEER",
+}
+
+COMPANY_CONTACT_SHEET = "Companies & Contacts"
+COMPANY_CONTACT_COLUMNS = [
+    "COMPANY",
+    "COMPANY_KEY",
+    "JOBS TODAY",
+    "JOB TITLES",
+    "RECRUITER NAME",
+    "RECRUITER TITLE",
+    "RECRUITER PROFILE",
+    "RECRUITER EMAIL",
+    "HIRING MANAGER NAME",
+    "HIRING MANAGER TITLE",
+    "HIRING MANAGER PROFILE",
+    "HIRING MANAGER EMAIL",
+    "SENIOR PEER NAME",
+    "SENIOR PEER TITLE",
+    "SENIOR PEER PROFILE",
+    "SENIOR PEER EMAIL",
+    "CONTACT STATUS",
+    "EVIDENCE / NOTES",
+]
+
 
 def harvest_contact_evidence(store: StateStore, cfg: Config) -> dict[str, int]:
     """Mine contact clues from job descriptions we already stored offline."""
@@ -4607,6 +4641,145 @@ def select_top_contacts(
                     break
         selected.extend(picked[:per_company])
     return selected
+
+
+def harvest_evidence_from_jobs(
+    store: StateStore | None,
+    jobs: Iterable[Job],
+    cfg: Config,
+) -> dict[str, int]:
+    """Mine clues from this run's kept job descriptions (offline, capped)."""
+    stats = {"records": 0, "emails": 0, "linkedin": 0, "names": 0}
+    if store is None:
+        return stats
+    limit = max(0, int(getattr(cfg, "harvest_contact_rows", 2000)))
+    for index, job in enumerate(jobs):
+        if index >= limit:
+            break
+        company = str(getattr(job, "company", "") or "").strip()
+        if not company_key(company):
+            continue
+        location = " ".join(filter(None, (
+            str(getattr(job, "city", "") or ""),
+            str(getattr(job, "country", "") or ""),
+            str(getattr(job, "location_raw", "") or ""),
+        )))
+        source_url = str(
+            getattr(job, "job_url", "")
+            or getattr(job, "apply_url", "")
+            or getattr(job, "source_page", "")
+            or ""
+        )
+        records = extract_contact_evidence(
+            getattr(job, "description", ""),
+            company=company,
+            source_url=source_url,
+            source="job_description",
+            location=location,
+            retrieved_at=str(getattr(job, "retrieved_at_utc", "") or "") or None,
+        )
+        for record in records:
+            store.upsert_contact_evidence(record)
+            stats["records"] += 1
+            stats["names"] += int(bool(record.get("contact_name")))
+            stats["emails"] += int(bool(record.get("email")))
+            stats["linkedin"] += int(bool(record.get("linkedin_url")))
+    return stats
+
+
+def build_company_contact_sheet_rows(
+    store: StateStore | None,
+    jobs: Iterable[Job],
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """One row per company in the final results, with 3 persona contact slots."""
+    stats = {"companies": 0, "manual": 0, "evidence": 0}
+    companies: dict[str, dict[str, Any]] = {}
+    for job in jobs:
+        key = company_key(getattr(job, "company", "") or "")
+        if not key:
+            continue
+        company = companies.setdefault(key, {
+            "company_key": key,
+            "company": str(getattr(job, "company", "") or "").strip(),
+            "jobs": 0,
+            "titles": [],
+        })
+        company["jobs"] += 1
+        title = str(getattr(job, "title", "") or "").strip()
+        if title and title not in company["titles"]:
+            company["titles"].append(title)
+    if not companies:
+        return [], stats
+
+    contact_rows = merged_contact_rows(store) if store is not None else []
+    relevant = [
+        row for row in contact_rows
+        if str(row.get("company_key") or "").lower() in companies
+    ]
+    selected = select_top_contacts(relevant, per_company=3)
+    best_by_company: dict[str, dict[str, dict[str, Any]]] = {}
+    for row in selected:
+        key = str(row.get("company_key") or "").lower()
+        persona = str(row.get("persona") or "").lower()
+        if key in companies and persona:
+            best_by_company.setdefault(key, {}).setdefault(persona, row)
+
+    rows: list[dict[str, Any]] = []
+    for key, company in companies.items():
+        found = best_by_company.get(key, {})
+        kinds = {str(row.get("kind") or "") for row in found.values()}
+        status = (
+            "manual" if "contact" in kinds
+            else "evidence" if "evidence" in kinds
+            else "none"
+        )
+        stats["companies"] += 1
+        stats["manual"] += int(status == "manual")
+        stats["evidence"] += int(status == "evidence")
+
+        titles = company["titles"]
+        title_text = " | ".join(titles[:6])
+        if len(titles) > 6:
+            title_text += f" (+{len(titles) - 6} more)"
+
+        notes: list[str] = []
+        row: dict[str, Any] = {
+            "COMPANY": company["company"],
+            "COMPANY_KEY": key,
+            "JOBS TODAY": company["jobs"],
+            "JOB TITLES": title_text,
+            "CONTACT STATUS": status,
+        }
+        for persona, target_title, query in CONTACT_PERSONAS:
+            prefix = PERSONA_COLUMN_PREFIX[persona]
+            contact = found.get(persona, {})
+            name = str(contact.get("contact_name") or "").strip()
+            title = str(contact.get("contact_title") or "").strip()
+            if not title:
+                title = (
+                    infer_next_role(titles[0]) if persona == "senior_peer" and titles
+                    else str(CONTACT_PERSONA_TITLES.get(persona) or target_title)
+                )
+            profile = str(contact.get("profile_url") or "").strip()
+            email = str(contact.get("email") or "").strip()
+            row.update({
+                f"{prefix} NAME": name,
+                f"{prefix} TITLE": title,
+                f"{prefix} PROFILE": profile,
+                f"{prefix} EMAIL": email,
+            })
+            if contact:
+                evidence = str(contact.get("evidence_text") or "").strip()
+                source_url = str(contact.get("source_url") or "").strip()
+                if evidence:
+                    notes.append(f"{persona}: {evidence}")
+                if source_url:
+                    notes.append(f"{persona} source: {source_url}")
+            else:
+                notes.append(f"Search: {query.format(company=company['company'])}")
+        row["EVIDENCE / NOTES"] = " | ".join(dict.fromkeys(notes))[:800]
+        rows.append(row)
+    return rows, stats
 
 
 def write_source_yield_csv(path: Path, rows: Iterable[dict[str, Any]]) -> Path:
@@ -5426,7 +5599,7 @@ def style_sheet(sheet: Any, columns: list[str]) -> None:
         letter = get_column_letter(index)
         if name in URL_COLUMNS:
             width = 46
-        elif name in {"DESCRIPTION", "LOCATION (RAW)"}:
+        elif name in {"DESCRIPTION", "LOCATION (RAW)", "JOB TITLES", "EVIDENCE / NOTES"}:
             width = 52
         elif name in {"JOB POSITION", "COMPANY"}:
             width = 34
@@ -5461,6 +5634,7 @@ def write_workbook(
     run_info: list[tuple[str, str]],
     summary: list[tuple[str, ...]],
     new_jobs: list[Job] | None = None,
+    contact_rows: list[dict[str, Any]] | None = None,
 ) -> Path:
     workbook = Workbook()
 
@@ -5522,6 +5696,20 @@ def write_workbook(
         if new_sheet.max_row > 1:
             new_sheet.auto_filter.ref = (
                 f"A1:{get_column_letter(len(CSV_COLUMNS))}{new_sheet.max_row}"
+            )
+
+    if contact_rows is not None:
+        contact_sheet = workbook.create_sheet(COMPANY_CONTACT_SHEET)
+        style_sheet(contact_sheet, COMPANY_CONTACT_COLUMNS)
+        for row in contact_rows:
+            contact_sheet.append([
+                row.get(column, "") for column in COMPANY_CONTACT_COLUMNS
+            ])
+        add_hyperlinks(contact_sheet, COMPANY_CONTACT_COLUMNS)
+        if contact_sheet.max_row > 1:
+            contact_sheet.auto_filter.ref = (
+                f"A1:{get_column_letter(len(COMPANY_CONTACT_COLUMNS))}"
+                f"{contact_sheet.max_row}"
             )
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -6497,6 +6685,19 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:  # noqa: BLE001 - state must never lose the scrape
             print(f"    ! company registry update failed: {exc}")
 
+    # Build the same-day contact sheet from the final kept jobs.  Failures are
+    # advisory: the scrape and workbook must still complete without state.
+    contact_sheet_rows: list[dict[str, Any]] = []
+    contact_sheet_stats = {"companies": 0, "manual": 0, "evidence": 0, "clues": 0}
+    try:
+        clue_stats = harvest_evidence_from_jobs(client.store, all_jobs, cfg)
+        contact_sheet_rows, contact_sheet_stats = build_company_contact_sheet_rows(
+            client.store, all_jobs
+        )
+        contact_sheet_stats["clues"] = clue_stats["records"]
+    except Exception as exc:  # noqa: BLE001 - contacts are optional enhancement
+        print(f"    ! contact sheet skipped: {exc}")
+
     # Source telemetry is written even with --no-state-db so the CSV can still
     # be inspected; the DB copy is what future budget decisions read.
     source_rows: list[dict[str, Any]] = []
@@ -6637,6 +6838,13 @@ def main(argv: list[str] | None = None) -> int:
             f"{budget_totals['recovery']} recovery",
         ),
         ("Source yield report", str(source_yield_path.resolve())),
+        (
+            "Contact sheet",
+            f"{contact_sheet_stats['companies']} companies, "
+            f"{contact_sheet_stats['manual']} manual, "
+            f"{contact_sheet_stats['evidence']} evidence, "
+            f"{contact_sheet_stats['clues']} clue(s)",
+        ),
     ]
     for host, verdict in robots_findings:
         run_info.append((f"robots.txt - {host}", verdict))
@@ -6663,6 +6871,7 @@ def main(argv: list[str] | None = None) -> int:
         run_info,
         summary,
         new_jobs=new_jobs if state_db_enabled else None,
+        contact_rows=contact_sheet_rows,
     )
 
     history.record({
@@ -6757,7 +6966,11 @@ def main(argv: list[str] | None = None) -> int:
             f"of {estimator.previous_run_count})"
         )
     console.print(timing)
-    console.print(f"    Excel: {written}  (Run Info, Summary, {len(per_site)} site sheets, All Jobs)")
+    sheet_names = f"Run Info, Summary, {len(per_site)} site sheets, All Jobs"
+    if new_jobs is not None:
+        sheet_names += ", New This Run"
+    sheet_names += f", {COMPANY_CONTACT_SHEET}"
+    console.print(f"    Excel: {written}  ({sheet_names})")
     if state_db_enabled and new_jobs_path is not None:
         console.print(
             f"    New this run: {len(new_jobs)} job(s)  ->  {new_jobs_path}"

@@ -164,9 +164,10 @@
       filled CSV into `state.db`, and export the top 3 contacts per company.
 - [x] **Offline contact evidence.** `contacts.py` mines stored job descriptions
       and cached payloads for labelled names, reporting lines, emails and public
-      LinkedIn URLs. `--harvest-contact-evidence` stores advisory clues in
-      `contact_evidence`; templates are pre-filled and exports keep manual rows
-      authoritative. No network calls, LinkedIn login, or guessed emails.
+      LinkedIn URLs. Advisory clues land in `contact_evidence`; every normal run
+      also adds a **Companies & Contacts** sheet to `jobs.xlsx`, one row per
+      final-result company, with manual rows authoritative. No network calls,
+      LinkedIn login, or guessed emails.
 - [ ] **Contact discovery providers (opt-in).** Add API/search providers for
       automatic contact finding (needs explicit keys/source policy).
 

@@ -145,7 +145,7 @@ out/results/       the results
   hirist.csv         Hirist keyword listings (India only)
   cutshort.csv       Cutshort category listings (India only)
   jobfound.csv
-  jobs.xlsx          Run Info + Summary + one sheet per site + All Jobs + New This Run
+  jobs.xlsx          Run Info + Summary + one sheet per site + All Jobs + New This Run + Companies & Contacts
   new_jobs-<YYYYMMDD-HHMMSS>.csv        only the rows not seen in the previous run
   apply_list-<YYYYMMDD-HHMMSS>.csv     compact apply-first list (only rows with an apply link)
   top10_today.csv                       the 10 highest-scoring apply-ready jobs, refreshed each run
@@ -441,10 +441,6 @@ python main.py --no-state-db      # no seen-jobs delta (no NEW flag / new_jobs C
 python main.py --no-auto-discover # do not harvest or probe new board candidates
 python main.py --discover-probes 5 # cap candidate probes for this run
 python main.py --keep-reposts     # keep roles a company relists under a new id
-python main.py --harvest-contact-evidence   # mine contact clues from stored jobs, then exit
-python main.py --contacts-template          # write 3 evidence-aware research slots per company
-python main.py --import-contacts out/results/company_contacts_template.csv
-python main.py --export-contacts            # export selected contacts from state.db
 python main.py --no-india-only    # keep non-India remote rows
 python main.py --us-visa-friendly # also keep US roles that look visa-friendly
 python main.py --sites greenhouse,lever
@@ -455,18 +451,28 @@ python main.py --out out --delay 2
 
 ### Contact research (offline)
 
-`--harvest-contact-evidence` reads only data already in `state.db` (stored job
-descriptions and cached ATS payloads). It records labelled names, reporting
-lines, public LinkedIn URLs and emails in `contact_evidence`; it never logs into
-LinkedIn, scrapes profiles, or guesses addresses. Evidence is advisory and
-capped by `HARVEST_CONTACT_ROWS` / `HARVEST_CONTACT_PAYLOADS`.
+A normal `python main.py` run now writes a **Companies & Contacts** sheet into
+`jobs.xlsx`. It contains one row for every company in the final results, with
+recruiter / hiring manager / one-level-senior contact slots and the evidence or
+search hint behind each slot. No separate harvest/template/export command is
+needed for the daily run.
 
-`--contacts-template` writes recruiter / hiring manager / one-level-senior
-rows per company, pre-filled with the best evidence plus `EVIDENCE_TEXT` and
-`SOURCE_URL` for review. Import the filled CSV with `--import-contacts` and
-export up to three persona-diverse contacts with `--export-contacts`. Rows in
-`company_contacts` (manual CSV/DB) are authoritative: evidence cannot overwrite
-them, and exports drop evidence duplicates of a stored contact.
+During that same run the script mines labelled names, reporting lines, public
+LinkedIn URLs and emails from the kept job descriptions. It never logs into
+LinkedIn, scrapes profiles, or guesses addresses. Evidence is advisory and
+capped by `HARVEST_CONTACT_ROWS`.
+
+Manual CSV/DB rows in `company_contacts` are authoritative: evidence cannot
+overwrite them, and the sheet drops evidence duplicates of a stored contact.
+For one-time manual seeding or backfill from older stored data, the advanced
+commands remain available:
+
+```bash
+python main.py --harvest-contact-evidence   # mine older stored jobs/cache, then exit
+python main.py --contacts-template          # write 3 evidence-aware research slots per company
+python main.py --import-contacts out/results/company_contacts_template.csv
+python main.py --export-contacts            # export selected contacts from state.db
+```
 
 ### Raw response cache
 
@@ -564,7 +570,7 @@ out/results/
   cutshort.csv       Cutshort category listings (India only)
   jobfound.csv       jobfound.org's aggregated feed
   board_health.csv   only with --check-boards: one row per board (SITE / BOARD / STATUS / ERROR)
-  jobs.xlsx          Run Info + Summary + one sheet per site + All Jobs + New This Run
+  jobs.xlsx          Run Info + Summary + one sheet per site + All Jobs + New This Run + Companies & Contacts
   new_jobs-<YYYYMMDD-HHMMSS>.csv  only the rows not seen in the previous run
   apply_list-<YYYYMMDD-HHMMSS>.csv  POSTED / ROLE / COMPANY / SCORE / LEVEL / CITY / APPLY URL / GOOGLE FORM, highest score first (one file per run)
   top10_today.csv  the same apply-list columns, limited to the 10 best-scoring jobs (overwritten each run)
