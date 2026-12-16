@@ -267,5 +267,49 @@ class GrowthHarvestTests(unittest.TestCase):
         self.assertEqual(exported[0]["DURATION_SECONDS"], "1.25")
 
 
+class ContactWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = StateStore(Path(self.tmp.name) / "state.db", hours=24)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_contact_template_has_three_personas_per_company(self):
+        self.store.upsert_company("Acme", source="job")
+        self.store.update_company_observations(
+            [{"company": "Acme", "site": "greenhouse", "board": "acme", "kept": 2}],
+            seen_at="2026-12-16T00:00:00Z",
+        )
+        companies = main.contact_target_companies(self.store, limit=10)
+        rows = main.build_contact_template_rows(companies)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual({row["PERSONA"] for row in rows}, {
+            "recruiter", "hiring_manager", "senior_peer"
+        })
+        self.assertTrue(all(row["COMPANY"] == "Acme" for row in rows))
+        self.assertTrue(all("Acme" in row["SUGGESTED_QUERY"] for row in rows))
+
+    def test_import_and_select_top_contacts_prefers_persona_diversity(self):
+        rows = [
+            {"COMPANY": "Acme", "PERSONA": "recruiter", "CONTACT_NAME": "R1",
+             "CONTACT_TITLE": "Recruiter", "PROFILE_URL": "https://example.com/r1"},
+            {"COMPANY": "Acme", "PERSONA": "recruiter", "CONTACT_NAME": "R2",
+             "CONTACT_TITLE": "Talent Partner", "PROFILE_URL": "https://example.com/r2"},
+            {"COMPANY": "Acme", "PERSONA": "hiring_manager", "CONTACT_NAME": "H1",
+             "CONTACT_TITLE": "Engineering Manager", "PROFILE_URL": "https://example.com/h1"},
+            {"COMPANY": "Acme", "PERSONA": "senior_peer", "CONTACT_NAME": "S1",
+             "CONTACT_TITLE": "Senior Data Scientist", "PROFILE_URL": "https://example.com/s1"},
+        ]
+        stats = main.import_contact_rows(self.store, rows)
+        self.assertEqual(stats["imported"], 4)
+        selected = main.select_top_contacts(self.store.company_contacts(), per_company=3)
+        self.assertEqual(len(selected), 3)
+        self.assertEqual({row["persona"] for row in selected}, {
+            "recruiter", "hiring_manager", "senior_peer"
+        })
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

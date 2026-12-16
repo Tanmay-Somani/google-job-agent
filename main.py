@@ -4195,6 +4195,258 @@ SOURCE_YIELD_COLUMNS = [
 ]
 
 
+CONTACT_TEMPLATE_COLUMNS = [
+    "COMPANY",
+    "COMPANY_KEY",
+    "PERSONA",
+    "TARGET_TITLE",
+    "SUGGESTED_QUERY",
+    "CONTACT_NAME",
+    "CONTACT_TITLE",
+    "PROFILE_URL",
+    "EMAIL",
+    "LOCATION",
+    "SOURCE",
+    "NOTES",
+]
+
+CONTACT_EXPORT_COLUMNS = [
+    "COMPANY",
+    "COMPANY_KEY",
+    "PERSONA",
+    "SENIORITY_RELATION",
+    "CONTACT_NAME",
+    "CONTACT_TITLE",
+    "PROFILE_URL",
+    "EMAIL",
+    "LOCATION",
+    "SOURCE",
+    "CONFIDENCE",
+    "VERIFIED",
+    "STATUS",
+    "RETRIEVED_AT",
+    "NOTES",
+]
+
+CONTACT_PERSONAS = [
+    (
+        "recruiter",
+        "Technical Recruiter / Talent Acquisition / HR",
+        "{company} technical recruiter OR talent acquisition India LinkedIn",
+    ),
+    (
+        "hiring_manager",
+        "Hiring Manager / Engineering Manager / Team Lead",
+        "{company} hiring manager OR engineering manager AI data India LinkedIn",
+    ),
+    (
+        "senior_peer",
+        "Senior/Lead in target function (one level senior)",
+        "{company} senior data scientist OR senior AI engineer OR senior ML engineer India LinkedIn",
+    ),
+]
+
+
+def contact_target_companies(
+    store: StateStore, *, limit: int = 100, min_openings: int = 0
+) -> list[dict[str, Any]]:
+    companies = store.companies_needing_contacts(limit=max(limit * 3, limit))
+    selected: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in companies:
+        openings = int(row.get("opening_count") or 0)
+        kept = int(row.get("kept_count") or 0)
+        if openings < min_openings and kept < min_openings:
+            continue
+        key = str(row.get("company_key") or "")
+        if key:
+            seen.add(key)
+        selected.append(row)
+        if len(selected) >= limit:
+            return selected
+
+    # Fallback for older DBs that have jobs but no company registry rows yet.
+    if len(selected) < limit:
+        for row in store._rows(
+            """
+            SELECT company, COUNT(*) AS opening_count
+            FROM jobs
+            WHERE closed_at IS NULL AND TRIM(company) <> ''
+            GROUP BY company
+            ORDER BY opening_count DESC, company COLLATE NOCASE
+            LIMIT ?
+            """,
+            (max(limit * 3, limit),),
+        ):
+            name = str(row["company"] or "").strip()
+            key = normalize_company_key(name)
+            if not name or key in seen:
+                continue
+            seen.add(key)
+            selected.append({
+                "company_key": key,
+                "name": name,
+                "opening_count": int(row["opening_count"] or 0),
+                "kept_count": 0,
+            })
+            if len(selected) >= limit:
+                break
+    return selected
+
+
+def build_contact_template_rows(
+    companies: Iterable[dict[str, Any]],
+) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    for company in companies:
+        name = str(company.get("name") or company.get("company_key") or "").strip()
+        key = str(company.get("company_key") or normalize_company_key(name))
+        for persona, target_title, query in CONTACT_PERSONAS:
+            rows.append({
+                "COMPANY": name,
+                "COMPANY_KEY": key,
+                "PERSONA": persona,
+                "TARGET_TITLE": target_title,
+                "SUGGESTED_QUERY": query.format(company=name),
+                "CONTACT_NAME": "",
+                "CONTACT_TITLE": "",
+                "PROFILE_URL": "",
+                "EMAIL": "",
+                "LOCATION": "",
+                "SOURCE": "manual",
+                "NOTES": "",
+            })
+    return rows
+
+
+def write_contact_template(path: Path, rows: Iterable[dict[str, str]]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=CONTACT_TEMPLATE_COLUMNS)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({key: row.get(key, "") for key in CONTACT_TEMPLATE_COLUMNS})
+    return path
+
+
+def read_contact_rows(path: Path) -> list[dict[str, str]]:
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        return [dict(row) for row in reader]
+
+
+def import_contact_rows(
+    store: StateStore, rows: Iterable[dict[str, Any]], *, source_default: str = "manual"
+) -> dict[str, int]:
+    stats = {"imported": 0, "skipped": 0, "companies": 0}
+    seen_companies: set[str] = set()
+    for row in rows:
+        company = str(
+            row.get("COMPANY") or row.get("company") or row.get("Company") or ""
+        ).strip()
+        name = str(
+            row.get("CONTACT_NAME") or row.get("contact_name") or row.get("name") or ""
+        ).strip()
+        title = str(
+            row.get("CONTACT_TITLE") or row.get("contact_title") or row.get("title") or ""
+        ).strip()
+        profile = str(
+            row.get("PROFILE_URL") or row.get("profile_url") or row.get("linkedin") or ""
+        ).strip()
+        email = str(row.get("EMAIL") or row.get("email") or "").strip()
+        if not company or not any([name, title, profile, email]):
+            stats["skipped"] += 1
+            continue
+        persona = str(row.get("PERSONA") or row.get("persona") or "").strip().lower()
+        notes = str(row.get("NOTES") or row.get("notes") or "").strip()
+        target = str(row.get("TARGET_TITLE") or row.get("target_title") or "").strip()
+        if target and not notes:
+            notes = f"target: {target}"
+        key = store.upsert_company_contact(
+            company=company,
+            contact_name=name,
+            contact_title=title,
+            persona=persona,
+            seniority_relation=target,
+            profile_url=profile,
+            email=email,
+            location=str(row.get("LOCATION") or row.get("location") or "").strip(),
+            source=str(row.get("SOURCE") or row.get("source") or source_default).strip() or source_default,
+            notes=notes,
+        )
+        if key:
+            stats["imported"] += 1
+            seen_companies.add(key)
+        else:
+            stats["skipped"] += 1
+    stats["companies"] = len(seen_companies)
+    return stats
+
+
+def write_company_contacts_csv(path: Path, rows: Iterable[dict[str, Any]]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=CONTACT_EXPORT_COLUMNS, extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            out = dict(row)
+            out["COMPANY"] = row.get("company_name") or row.get("COMPANY") or ""
+            out["COMPANY_KEY"] = row.get("company_key") or ""
+            out["CONTACT_NAME"] = row.get("contact_name") or ""
+            out["CONTACT_TITLE"] = row.get("contact_title") or ""
+            out["PROFILE_URL"] = row.get("profile_url") or ""
+            out["SENIORITY_RELATION"] = row.get("seniority_relation") or ""
+            out["RETRIEVED_AT"] = row.get("retrieved_at") or ""
+            writer.writerow({key: out.get(key, "") for key in CONTACT_EXPORT_COLUMNS})
+    return path
+
+
+def select_top_contacts(
+    rows: Iterable[dict[str, Any]], *, per_company: int = 3
+) -> list[dict[str, Any]]:
+    """Pick up to N contacts per company, preferring persona diversity."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        key = str(row.get("company_key") or normalize_company_key(str(row.get("company_name") or "")))
+        if not key:
+            continue
+        grouped.setdefault(key, []).append(dict(row))
+
+    selected: list[dict[str, Any]] = []
+    persona_order = {"recruiter": 0, "hiring_manager": 1, "senior_peer": 2}
+    for key in sorted(grouped):
+        items = grouped[key]
+        items.sort(
+            key=lambda item: (
+                persona_order.get(str(item.get("persona") or "").lower(), 9),
+                -float(item.get("confidence") or 0),
+                str(item.get("retrieved_at") or ""),
+            ),
+            reverse=False,
+        )
+        picked: list[dict[str, Any]] = []
+        used_personas: set[str] = set()
+        # First pass: one per persona.
+        for item in items:
+            persona = str(item.get("persona") or "").lower() or "_"
+            if persona in used_personas:
+                continue
+            picked.append(item)
+            used_personas.add(persona)
+            if len(picked) >= per_company:
+                break
+        # Second pass: fill remaining slots.
+        if len(picked) < per_company:
+            for item in items:
+                if item in picked:
+                    continue
+                picked.append(item)
+                if len(picked) >= per_company:
+                    break
+        selected.extend(picked[:per_company])
+    return selected
+
+
 def write_source_yield_csv(path: Path, rows: Iterable[dict[str, Any]]) -> Path:
     """Export the telemetry that drives board budgets and query tuning."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -5394,6 +5646,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="Max new board candidates to probe this run (default 20)",
     )
     parser.add_argument(
+        "--contacts-template",
+        nargs="?",
+        const="out/results/company_contacts_template.csv",
+        help=(
+            "Write a manual contact-research template (3 persona slots per company) "
+            "and exit. Optionally pass an output path."
+        ),
+    )
+    parser.add_argument(
+        "--import-contacts",
+        help="Import a filled contacts CSV into state.db and export company_contacts.csv",
+    )
+    parser.add_argument(
+        "--export-contacts",
+        nargs="?",
+        const="out/results/company_contacts.csv",
+        help="Export selected company contacts from state.db and exit. Optionally pass a path.",
+    )
+    parser.add_argument(
+        "--max-contact-companies",
+        type=int,
+        default=100,
+        help="Max companies to include in contact template/export selection (default 100)",
+    )
+    parser.add_argument(
         "--check-boards",
         action="store_true",
         help=(
@@ -5487,6 +5764,52 @@ def main(argv: list[str] | None = None) -> int:
 
     client = Client(cfg)
     run_id = 0
+
+    # --- Option A: manual contact workflow (no network) -------------------- #
+    contact_cmd = any([
+        getattr(args, "contacts_template", None),
+        getattr(args, "import_contacts", None),
+        getattr(args, "export_contacts", None),
+    ])
+    if contact_cmd:
+        if client.store is None:
+            console.print("[red]Contact commands require the state DB (remove --no-state-db).[/red]")
+            return 2
+        max_companies = max(1, int(getattr(args, "max_contact_companies", 100) or 100))
+        if getattr(args, "contacts_template", None):
+            companies = contact_target_companies(
+                client.store, limit=max_companies, min_openings=0
+            )
+            rows = build_contact_template_rows(companies)
+            out_path = Path(args.contacts_template)
+            write_contact_template(out_path, rows)
+            console.print(
+                f"    Contacts template: {out_path} "
+                f"({len(companies)} companies, {len(rows)} persona slots)"
+            )
+        if getattr(args, "import_contacts", None):
+            import_path = Path(args.import_contacts)
+            rows = read_contact_rows(import_path)
+            stats = import_contact_rows(client.store, rows)
+            export_path = cfg.out_dir / "company_contacts.csv"
+            exported = select_top_contacts(
+                client.store.company_contacts(limit=10000), per_company=3
+            )
+            write_company_contacts_csv(export_path, exported)
+            console.print(
+                f"    Imported contacts: {stats['imported']} row(s), "
+                f"{stats['skipped']} skipped, {stats['companies']} companies"
+            )
+            console.print(f"    Contacts export: {export_path} ({len(exported)} row(s))")
+        if getattr(args, "export_contacts", None):
+            export_path = Path(args.export_contacts)
+            exported = select_top_contacts(
+                client.store.company_contacts(limit=10000), per_company=3
+            )
+            write_company_contacts_csv(export_path, exported)
+            console.print(f"    Contacts export: {export_path} ({len(exported)} row(s))")
+        return 0
+
     if client.store is not None:
         run_id = client.store.begin_run(
             iso_utc(started),

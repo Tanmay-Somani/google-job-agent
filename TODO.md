@@ -159,6 +159,11 @@
       company/board confidence scores.
 - [ ] **Dedicated `--evolve` mode.** Run harvesting/probing/telemetry reporting
       without a full scrape.
+- [x] **Contact workflow (Option A, manual).** Generate a per-company contact
+      research template (recruiter / hiring manager / one-level-senior), import a
+      filled CSV into `state.db`, and export the top 3 contacts per company.
+- [ ] **Contact discovery providers (opt-in).** Add API/search providers for
+      automatic contact finding (needs explicit keys/source policy).
 
 ## Data quality
 

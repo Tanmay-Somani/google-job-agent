@@ -322,6 +322,28 @@ class StateStore:
 
                 CREATE INDEX IF NOT EXISTS idx_source_stats_run
                     ON source_stats (run_id, site, board);
+
+                CREATE TABLE IF NOT EXISTS company_contacts (
+                    company_key      TEXT NOT NULL DEFAULT '',
+                    company_name     TEXT NOT NULL DEFAULT '',
+                    contact_name     TEXT NOT NULL DEFAULT '',
+                    contact_title    TEXT NOT NULL DEFAULT '',
+                    persona          TEXT NOT NULL DEFAULT '',
+                    seniority_relation TEXT NOT NULL DEFAULT '',
+                    profile_url      TEXT NOT NULL DEFAULT '',
+                    email            TEXT NOT NULL DEFAULT '',
+                    location         TEXT NOT NULL DEFAULT '',
+                    source           TEXT NOT NULL DEFAULT 'manual',
+                    confidence       REAL NOT NULL DEFAULT 0.5,
+                    verified         INTEGER NOT NULL DEFAULT 0,
+                    status           TEXT NOT NULL DEFAULT 'active',
+                    retrieved_at     TEXT NOT NULL,
+                    notes            TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (company_key, contact_name, contact_title, profile_url)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_company_contacts_company
+                    ON company_contacts (company_key, status);
                 """
             )
             # Existing databases predate the health/growth columns.  Add them
@@ -1064,6 +1086,146 @@ class StateStore:
     def companies(self, limit: int = 100) -> list[dict[str, Any]]:
         rows = self._rows(
             "SELECT * FROM companies ORDER BY kept_count DESC, last_seen DESC LIMIT ?",
+            (max(1, int(limit)),),
+        )
+        return [dict(row) for row in rows]
+
+    # -- contacts (manual / imported, Option A) --------------------------- #
+    def upsert_company_contact(
+        self,
+        *,
+        company: str,
+        contact_name: str = "",
+        contact_title: str = "",
+        persona: str = "",
+        seniority_relation: str = "",
+        profile_url: str = "",
+        email: str = "",
+        location: str = "",
+        source: str = "manual",
+        confidence: float = 0.5,
+        verified: bool = False,
+        status: str = "active",
+        notes: str = "",
+        retrieved_at: str | None = None,
+    ) -> str:
+        """Store a contact lead for a company.
+
+        Manual rows are authoritative. Identity is based on company key plus
+        name/title/profile URL so the same person can be refreshed safely.
+        """
+        company_name = (company or "").strip()
+        company_key = normalize_company_key(company_name)
+        if not company_key:
+            return ""
+        name = (contact_name or "").strip()
+        title = (contact_title or "").strip()
+        url = (profile_url or "").strip()
+        seen_at = retrieved_at or _iso()
+        if not any([name, title, url, (email or "").strip()]):
+            return ""
+        with self._lock:
+            existing = self._conn.execute(
+                """
+                SELECT source, status FROM company_contacts
+                WHERE company_key = ? AND contact_name = ? AND contact_title = ?
+                  AND profile_url = ?
+                """,
+                (company_key, name, title, url),
+            ).fetchone()
+            manual_locked = bool(
+                existing and str(existing["source"] or "") == "manual"
+                and source != "manual"
+            )
+            if existing is None:
+                self._conn.execute(
+                    """
+                    INSERT INTO company_contacts (
+                        company_key, company_name, contact_name, contact_title,
+                        persona, seniority_relation, profile_url, email, location,
+                        source, confidence, verified, status, retrieved_at, notes
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        company_key, company_name, name, title,
+                        (persona or "").strip(), (seniority_relation or "").strip(),
+                        url, (email or "").strip(), (location or "").strip(),
+                        (source or "manual").strip(), float(confidence),
+                        1 if verified else 0, (status or "active").strip(),
+                        seen_at, (notes or "").strip(),
+                    ),
+                )
+            elif not manual_locked:
+                self._conn.execute(
+                    """
+                    UPDATE company_contacts SET
+                        company_name = CASE WHEN ? <> '' THEN ? ELSE company_name END,
+                        persona = CASE WHEN ? <> '' THEN ? ELSE persona END,
+                        seniority_relation = CASE WHEN ? <> '' THEN ? ELSE seniority_relation END,
+                        email = CASE WHEN ? <> '' THEN ? ELSE email END,
+                        location = CASE WHEN ? <> '' THEN ? ELSE location END,
+                        source = CASE WHEN ? <> '' THEN ? ELSE source END,
+                        confidence = MAX(confidence, ?),
+                        verified = MAX(verified, ?),
+                        status = CASE WHEN ? <> '' THEN ? ELSE status END,
+                        retrieved_at = ?,
+                        notes = CASE WHEN ? <> '' THEN ? ELSE notes END
+                    WHERE company_key = ? AND contact_name = ? AND contact_title = ?
+                      AND profile_url = ?
+                    """,
+                    (
+                        company_name, company_name,
+                        (persona or "").strip(), (persona or "").strip(),
+                        (seniority_relation or "").strip(), (seniority_relation or "").strip(),
+                        (email or "").strip(), (email or "").strip(),
+                        (location or "").strip(), (location or "").strip(),
+                        (source or "").strip(), (source or "").strip(),
+                        float(confidence),
+                        1 if verified else 0,
+                        (status or "").strip(), (status or "").strip(),
+                        seen_at,
+                        (notes or "").strip(), (notes or "").strip(),
+                        company_key, name, title, url,
+                    ),
+                )
+            self._conn.commit()
+        return company_key
+
+    def company_contacts(
+        self,
+        company: str | None = None,
+        *,
+        limit: int = 500,
+        active_only: bool = True,
+    ) -> list[dict[str, Any]]:
+        where = []
+        params: list[Any] = []
+        if company:
+            where.append("company_key = ?")
+            params.append(normalize_company_key(company))
+        if active_only:
+            where.append("status = 'active'")
+        sql = "SELECT * FROM company_contacts"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY company_name COLLATE NOCASE, persona, confidence DESC, retrieved_at DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        return [dict(row) for row in self._rows(sql, tuple(params))]
+
+    def companies_needing_contacts(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Companies with openings/kept roles, ranked for contact research."""
+        rows = self._rows(
+            """
+            SELECT c.*,
+                   (
+                       SELECT COUNT(*) FROM company_contacts cc
+                       WHERE cc.company_key = c.company_key AND cc.status = 'active'
+                   ) AS contact_count
+            FROM companies c
+            WHERE c.status NOT IN ('disabled', 'blacklisted')
+            ORDER BY c.kept_count DESC, c.opening_count DESC, c.last_seen DESC
+            LIMIT ?
+            """,
             (max(1, int(limit)),),
         )
         return [dict(row) for row in rows]

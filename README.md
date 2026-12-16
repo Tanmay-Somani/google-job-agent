@@ -151,6 +151,8 @@ out/results/       the results
   top10_today.csv                       the 10 highest-scoring apply-ready jobs, refreshed each run
   board_health.csv                      only with --check-boards: SITE / BOARD / STATUS / ERROR
   source_yield.csv                      per run / site / board / query yield and cost
+  company_contacts_template.csv         only with --contacts-template
+  company_contacts.csv                  imported/exported company contacts (manual Option A)
   validation_report.txt  pass / warn / fail checks on the rows that were written
 ```
 
@@ -437,6 +439,9 @@ python main.py --no-state-db      # no seen-jobs delta (no NEW flag / new_jobs C
 python main.py --no-auto-discover # do not harvest or probe new board candidates
 python main.py --discover-probes 5 # cap candidate probes for this run
 python main.py --keep-reposts     # keep roles a company relists under a new id
+python main.py --contacts-template          # write 3 contact-research slots per company
+python main.py --import-contacts out/results/company_contacts_template.csv
+python main.py --export-contacts            # export selected contacts from state.db
 python main.py --no-india-only    # keep non-India remote rows
 python main.py --us-visa-friendly # also keep US roles that look visa-friendly
 python main.py --sites greenhouse,lever
