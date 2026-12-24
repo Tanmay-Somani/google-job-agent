@@ -44,7 +44,8 @@ def job_fingerprint(
     site = (site or "").strip().lower()
     ident = (job_id or "").strip()
     if not ident:
-        ident = (apply_url or job_url or "").strip().lower()
+        from normalize import canonicalize_url
+        ident = canonicalize_url(apply_url or job_url or "").lower()
     if not ident:
         ident = (
             f"{(title or '').strip().lower()}|{(company or '').strip().lower()}"
