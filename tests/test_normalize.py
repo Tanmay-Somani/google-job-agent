@@ -9,7 +9,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import main
 from cache_db import job_fingerprint
-from filters import dedupe
 from models import Job
 from normalize import (
     canonical_dedupe_key, canonicalize_url, dedupe_jobs,

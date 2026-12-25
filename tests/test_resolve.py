@@ -16,7 +16,7 @@ import main
 from models import Config
 from pipeline import RunResult, SearchRequest, run_search
 from resolve import (
-    Resolution, canonicalize_url, is_job_posting_url, resolve_many,
+    canonicalize_url, resolve_many,
     resolve_url, resolutions_as_json, run_resolve,
 )
 

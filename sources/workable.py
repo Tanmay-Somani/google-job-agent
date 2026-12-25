@@ -2,25 +2,11 @@
 """Source adapter."""
 from __future__ import annotations
 
-import json
-import re
-import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta, timezone
-from email.utils import parsedate_to_datetime
-from typing import Any
-from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit, urlunsplit
+from urllib.parse import quote
 
-from bs4 import BeautifulSoup
-
-from cache_db import StateStore
-from concurrent.futures import ThreadPoolExecutor
-import requests
-import time
 from http_client import Client
 from filters import extract_google_form_url
 from models import *  # noqa: F401,F403
-from scoring import DEFAULT_WEIGHTS, score_job
-
 
 def fetch_workable(client: Client, board: str) -> list[Job]:
     """Read a Workable board through its public widget JSON."""

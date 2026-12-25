@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import csv
-import json
-import math
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Iterable
 
 from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.styles import Alignment
 from openpyxl.utils import get_column_letter
 
 from http_client import HEADER_FILL, HEADER_FONT
@@ -24,18 +22,6 @@ def write_csv(path: Path, jobs: list[Job]) -> Path:
         for job in jobs:
             writer.writerow(job.as_row())
     return path
-
-
-APPLY_LIST_COLUMNS = [
-    "POSTED",
-    "ROLE",
-    "COMPANY",
-    "SCORE",
-    "LEVEL",
-    "CITY",
-    "APPLY URL",
-    "GOOGLE FORM",
-]
 
 
 APPLY_LIST_COLUMNS = [

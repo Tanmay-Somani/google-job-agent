@@ -6,12 +6,15 @@ import html as html_lib
 import re
 from datetime import timedelta
 from typing import Any
-from urllib.parse import parse_qs, urlparse, urlsplit, urlunsplit
+from urllib.parse import urlparse
 
 from cache_db import job_fingerprint, normalize_company_key
 from models import *  # noqa: F401,F403
+from normalize import dedupe_jobs
 from scoring import DEFAULT_WEIGHTS, score_job
 
+# Google Forms are Google-hosted like the jobs panel, but unlike a panel URL
+# they *are* an application form, so they must survive the Google filter.
 GOOGLE_FORM_RE = re.compile(
     r"https?://(?:"
     r"forms\.gle/[^\s\"'<>]+"
@@ -197,15 +200,9 @@ def enrich_and_filter(jobs: list[Job], cfg: Config) -> tuple[list[Job], dict[str
     return kept, stats
 
 
-def dedupe(jobs: list[Job]) -> list[Job]:
-    """Collapse duplicate rows using canonical URL/id identities."""
-    from normalize import dedupe_jobs
-    return dedupe_jobs(jobs)
-
-
-def company_key(company: str) -> str:
-    """Normalise an employer name so case / punctuation do not split groups."""
-    return normalize_company_key(company)
+# Compatibility aliases: canonical implementations live in normalize / cache_db.
+dedupe = dedupe_jobs
+company_key = normalize_company_key
 
 
 def best_per_company(jobs: list[Job]) -> list[Job]:
@@ -398,16 +395,3 @@ def is_google_url(url: str) -> bool:
     except ValueError:
         return False
     return parsed.scheme in ("http", "https") and is_google_host(parsed.netloc)
-
-
-
-
-# Google Forms are Google-hosted like the jobs panel, but unlike a panel URL
-# they *are* an application form, so they must survive the Google filter.
-GOOGLE_FORM_RE = re.compile(
-    r"https?://(?:"
-    r"forms\.gle/[^\s\"'<>]+"
-    r"|(?:docs|forms)\.google\.com/forms/[^\s\"'<>]+"
-    r")",
-    re.IGNORECASE,
-)

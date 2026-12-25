@@ -8,21 +8,15 @@ import csv
 import hashlib
 import html as html_lib
 import json
-import math
 import os
 import re
-import random
-import threading
-import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit, urlunsplit
 
-from cache_db import StateStore, content_key, job_fingerprint, normalize_company_key
-from scoring import DEFAULT_WEIGHTS, score_job
+from cache_db import content_key, job_fingerprint
 
 # --------------------------------------------------------------------------- #
 # Seed board list - verified working boards.  boards.csv is created from this

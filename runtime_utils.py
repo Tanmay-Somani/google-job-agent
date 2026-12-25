@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import json
 import math
-import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from rich.progress import ProgressColumn, TextColumn
+from rich.progress import ProgressColumn
 from rich.text import Text
 
 from models import *  # noqa: F401,F403
@@ -190,14 +189,7 @@ class EstimateColumn(ProgressColumn):
         self.estimator = estimator
 
     def render(self, task: Any) -> Any:
-        from rich.text import Text
-
         remaining = self.estimator.remaining()
         if self.estimator.samples_used == 0 and self.estimator.observed_total() is None:
             return Text("-", style="dim")
         return Text(f"~{format_duration(remaining)} left", style="cyan")
-
-
-# --------------------------------------------------------------------------- #
-# Main
-# --------------------------------------------------------------------------- #

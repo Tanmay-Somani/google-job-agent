@@ -5,10 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import random
-import re
 import threading
 import time
-from datetime import datetime, timezone
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib import robotparser
@@ -191,6 +190,7 @@ class Client:
     def _make_session(self) -> requests.Session:
         retry = Retry(
             total=3,
+            connect=1, read=1, other=1,  # NEW: one retry for connection/SSL errors
             backoff_factor=1.2,
             status_forcelist=(429, 500, 502, 503, 504),
             allowed_methods=frozenset({"GET", "POST"}),

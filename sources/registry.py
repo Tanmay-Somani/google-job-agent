@@ -22,7 +22,6 @@ from sources.base import SourceAdapter
 
 SOURCES: dict[str, SourceAdapter] = {}
 
-
 def register(adapter: SourceAdapter) -> None:
     SOURCES[adapter.key] = adapter
 
@@ -104,7 +103,6 @@ def _probe_board(
 
 def _probe(site: str):
     """Build the adapter's probe URL (used by discovery + health checks)."""
-    from urllib.parse import quote
     def build(board: str) -> str:
         if site == "greenhouse":
             return f"https://boards-api.greenhouse.io/v1/boards/{quote(board)}/jobs?content=true"

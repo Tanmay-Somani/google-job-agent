@@ -9,10 +9,10 @@ from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import parse_qs, urlparse
 
-from cache_db import StateStore, normalize_company_key
+from cache_db import StateStore
 from models import *  # noqa: F401,F403
 from sources.registry import (
-    BOARD_SITES, DISCOVERY_SITES, FEED_SOURCES, SOURCES, probe_url_for,
+    BOARD_SITES, DISCOVERY_SITES, SOURCES, probe_url_for,
 )
 
 def board_key_from_url(url: str) -> tuple[str, str] | None:

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,38 +19,36 @@ from typing import Any
 from rich import box
 from rich.console import Console
 from rich.panel import Panel
+from rich.progress import (
+    BarColumn, MofNCompleteColumn, Progress, SpinnerColumn,
+    TextColumn, TimeElapsedColumn,
+)
 from rich.table import Table
 
-from cache_db import StateStore, content_key, job_fingerprint, normalize_company_key
-from contacts import extract_contact_evidence, extract_from_payload, infer_next_role
-from scoring import DEFAULT_WEIGHTS, score_job
+from cache_db import JobSyncResult
 
 from models import *  # noqa: F401,F403
 from normalize import canonicalize_url, canonical_dedupe_key, dedupe_jobs, normalize_job_fields  # noqa: F401
-from http_client import Client, RawCache, check_robots
+from http_client import Client, check_robots
 from filters import (
-    is_google_host, is_google_url, is_google_form_url, extract_google_form_url,
-    detect_form_url, enrich_and_filter, dedupe, company_key, best_per_company,
-    drop_republished, is_india_or_remote, build_india_remote_dump, score_and_sort,
+    enrich_and_filter, dedupe, company_key, best_per_company,
+    drop_republished, build_india_remote_dump, score_and_sort,
 )
 from exporters import (
     write_csv, write_apply_list, write_wide_dump, validate_jobs, write_validation_report,
-    style_sheet, add_hyperlinks, write_workbook, write_source_yield_csv,
-    write_contact_template, write_company_contacts_csv,
+    write_workbook, write_source_yield_csv,
 )
 from discovery import (
-    board_key_from_url, load_seed_packs, load_boards_file, harvest_boards_from_jobs,
-    save_boards_file, _discovery_url, _discovery_has_jobs, company_slugs, load_company_names,
+    load_boards_file, harvest_boards_from_jobs,
+    save_boards_file, load_company_names,
     discover_boards, harvest_jobs_into_registry, harvest_stored_data_into_registry,
     probe_candidate_boards, check_all_boards,
 )
 from contacts_pipeline import (
-    harvest_contact_evidence, contact_target_companies, build_contact_template_rows,
-    read_contact_rows, import_contact_rows, merged_contact_rows, select_top_contacts,
     harvest_evidence_from_jobs, build_company_contact_sheet_rows,
 )
-from runtime_utils import format_duration, percentile, robust_average, RunHistory, RunEstimator, EstimateColumn
-from sources.registry import SOURCES, BOARD_SITES, FEED_SOURCES, DISCOVERY_SITES, fetchers_for, probe_url_for
+from runtime_utils import format_duration, RunHistory, RunEstimator, EstimateColumn
+from sources.registry import BOARD_SITES, FEED_SOURCES, fetchers_for
 from resolve import Resolution, resolve_url, resolve_many, run_resolve  # noqa: F401
 
 

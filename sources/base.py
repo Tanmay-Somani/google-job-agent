@@ -2,12 +2,11 @@
 """Common source-adapter contract for all scrapers."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from http_client import Client
 from models import Config, Job, SourceKind
-
 
 @dataclass(frozen=True)
 class SourceAdapter:

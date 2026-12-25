@@ -350,7 +350,6 @@ class BinaryAdapterTests(unittest.TestCase):
 
     def test_detail_failure_keeps_the_listing_row(self):
         page_url = "https://binary.so/acme"
-        job_url = "https://binary.so/ABC123"
         initial = {
             "pageName": "Acme",
             "forms": [{

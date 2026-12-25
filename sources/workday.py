@@ -2,25 +2,14 @@
 """Source adapter."""
 from __future__ import annotations
 
-import json
-import re
-import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta, timezone
-from email.utils import parsedate_to_datetime
 from typing import Any
-from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit, urlunsplit
 
-from bs4 import BeautifulSoup
-
-from cache_db import StateStore
 from concurrent.futures import ThreadPoolExecutor
 import requests
 import time
 from http_client import Client
 from filters import extract_google_form_url
 from models import *  # noqa: F401,F403
-from scoring import DEFAULT_WEIGHTS, score_job
-
 
 def fetch_workday(client: Client, board: str, cfg: Config) -> list[Job]:
     """Read a Workday board via its public cxs API.
@@ -59,6 +48,10 @@ def fetch_workday(client: Client, board: str, cfg: Config) -> list[Job]:
                 raise RuntimeError(f"unavailable ({status} - {reason})")
             print(f"    [workday] {board} search {term!r}: {exc}")
             continue
+        except requests.ConnectionError as exc:  # NEW: includes SSLError
+            if not postings:
+                raise RuntimeError(f"connection failed: {exc}")
+            break  # keep what we already found
         except Exception as exc:  # noqa: BLE001
             print(f"    [workday] {board} search {term!r}: {exc}")
             continue
@@ -104,7 +97,7 @@ def fetch_workday(client: Client, board: str, cfg: Config) -> list[Job]:
         # Detail pages are independent, so fetch them concurrently instead of
         # paying one round trip per posting.
         with ThreadPoolExecutor(
-            max_workers=max(1, min(cfg.workers, len(related)))
+            max_workers=max(1, min(4, cfg.workers, len(related)))
         ) as pool:
             details = list(pool.map(fetch_detail, related))
 
